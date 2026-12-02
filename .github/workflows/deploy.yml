@@ -1,7 +1,7 @@
 # =============================================================================
 # .github/workflows/deploy.yml — onetone-store CI/CD
 # Branch main       → build tag :latest  → deploy ke testing  (43.133.139.76)
-# Branch production → build tag :production → deploy ke production (43.129.40.41)
+# Branch production: auto-deploy DISABLED; manual release pipeline pending.
 # =============================================================================
 
 name: Build & Deploy onetone-store
@@ -10,7 +10,8 @@ on:
   push:
     branches:
       - main
-      - production
+  pull_request:
+    branches: [production]
 
 env:
   REGISTRY: ghcr.io
@@ -22,6 +23,7 @@ jobs:
   # Tentukan tag berdasarkan branch, lalu build & push
   # ───────────────────────────────────────────────────────
   build-and-push:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     name: 🐳 Build & Push Docker Image
     runs-on: ubuntu-latest
     permissions:
@@ -161,64 +163,28 @@ jobs:
             docker image prune -f
 
   # ───────────────────────────────────────────────────────
-  # JOB 3: DEPLOY PRODUCTION
-  # Hanya jalan saat push ke branch production
+  # PRODUCTION SAFETY LOCKDOWN — NO DEPLOYMENT JOB
+  # Production release requires a separate reviewed manual workflow
+  # with backup, database preflight, immutable image digests and approvals.
   # ───────────────────────────────────────────────────────
-  deploy-production:
-    name: 🚀 Deploy ke Production
+  production-safety-guard:
+    name: Production auto-deploy disabled (read-only)
+    if: github.event_name == 'pull_request' && github.base_ref == 'production'
     runs-on: ubuntu-latest
-    needs: build-and-push
-    if: github.ref == 'refs/heads/production'
-
+    permissions:
+      contents: read
     steps:
-      - name: Checkout (untuk copy compose file)
-        uses: actions/checkout@v4
-
-      - name: Copy compose file ke server production
-        uses: appleboy/scp-action@v0.1.7
-        with:
-          host: ${{ secrets.VPS_HOST_PROD }}
-          username: ${{ secrets.VPS_USER_PROD }}
-          key: ${{ secrets.VPS_SSH_KEY_PROD }}
-          source: "docker-compose.prod.yml"
-          target: "/opt/apps/onetone-store/"
-
-      - name: SSH ke VPS Production & deploy
-        uses: appleboy/ssh-action@v1.0.3
-        with:
-          host: ${{ secrets.VPS_HOST_PROD }}
-          username: ${{ secrets.VPS_USER_PROD }}
-          key: ${{ secrets.VPS_SSH_KEY_PROD }}
-          script: |
-            set -e
-            cd /opt/apps/onetone-store
-
-            # Tulis .env — dibaca docker compose untuk MySQL vars
-            cat > .env << 'ENVEOF'
-            MYSQL_ROOT_PASSWORD=${{ secrets.MYSQL_ROOT_PASSWORD_PROD }}
-            MYSQL_APP_PASSWORD=${{ secrets.MYSQL_APP_PASSWORD_PROD }}
-            ENVEOF
-
-            # Tulis .env.app — dibaca container Next.js
-            cat > .env.app << 'ENVEOF'
-            ${{ secrets.ENV_PROD }}
-            ENVEOF
-
-            docker compose -f docker-compose.prod.yml pull
-
-            # Pastikan database tersedia, tetapi pertahankan container aplikasi lama
-            # sampai perubahan schema berhasil. Jika migrator gagal, `set -e`
-            # menghentikan deploy sebelum image aplikasi baru diaktifkan.
-            docker compose -f docker-compose.prod.yml up -d onetone-db
-
-            # Terapkan hanya migration versioned yang belum tercatat. Exit non-zero
-            # menghentikan deploy sebelum container aplikasi baru diaktifkan.
-            # docker pull eksplisit WAJIB — docker run tidak re-pull image yang
-            # tag-nya sudah ada di cache lokal walau versi di registry sudah beda.
-            docker pull ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:production-migrate
-            docker run --rm --network onetone-store_onetone-net --env-file .env.app \
-              ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:production-migrate
-
-            docker compose -f docker-compose.prod.yml up -d --remove-orphans
-
-            docker image prune -f
+      - uses: actions/checkout@v4
+      - name: Check no legacy production deployment
+        shell: bash
+        run: |
+          set -euo pipefail
+          if grep -Eq '^[[:space:]]*deploy-production:' .github/workflows/deploy.yml; then
+            echo "::error::Legacy production deployment job is still present"
+            exit 1
+          fi
+          if grep -Eq '^[[:space:]]*- production[[:space:]]*$' .github/workflows/deploy.yml; then
+            echo "::error::Production branch must not trigger on push"
+            exit 1
+          fi
+          echo "PASS: No production push trigger or deployment job"
