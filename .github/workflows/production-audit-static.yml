@@ -8,6 +8,8 @@ on:
       - tests/production-readiness-audit.test.sh
       - docs/runbooks/production-readiness-auditor-v01.md
       - .github/workflows/production-audit-static.yml
+      - .github/workflows/production-readiness-audit.yml
+      - tests/production-audit-workflow.test.sh
 
 permissions:
   contents: read
@@ -20,4 +22,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Syntax and fail-closed safety tests
-        run: bash tests/production-readiness-audit.test.sh
+        run: |
+          bash tests/production-readiness-audit.test.sh
+          bash tests/production-audit-workflow.test.sh
