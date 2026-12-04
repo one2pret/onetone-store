@@ -1,0 +1,23 @@
+name: Production Auditor Safety Checks
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - scripts/production-readiness-audit.sh
+      - tests/production-readiness-audit.test.sh
+      - docs/runbooks/production-readiness-auditor-v01.md
+      - .github/workflows/production-audit-static.yml
+
+permissions:
+  contents: read
+
+jobs:
+  auditor-safety:
+    name: Validate read-only audit guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+      - name: Syntax and fail-closed safety tests
+        run: bash tests/production-readiness-audit.test.sh
