@@ -30,6 +30,13 @@
 - **Keputusan:** Tidak klaim LIVE siap sebelum berhasil: audit database SELECT-only dan schema/journal parity; backup restore di isolated clone; checkout dan webhook idempotency; state stock/voucher/points/invoice konsisten; pembayaran TEST lengkap; provider Xendit/Biteship LIVE terverifikasi; satu order dan pengiriman nyata yang disetujui; rollback dan monitoring.
 - **Tidak cukup:** PR merged, aplikasi `running`, Actions PASS, sandbox PAID sekali atau URL pembayaran berhasil dibuka.
 
+## D-REL-005 — Backup + restore rehearsal before production DB preflight
+
+- **Status:** Disetujui owner 2026-12-09.
+- **Keputusan:** Backup production dan restore rehearsal di container sekali-pakai tanpa network dikerjakan sebelum DB preflight v0.2.
+- **Alasan:** DB production berisi data nyata dan belum ada bukti backup. DB preflight memerlukan pembuatan user MySQL read-only (perubahan pada `mysql.user`), yang sebaiknya dilakukan setelah backup terbukti dapat di-restore.
+- **Batas:** Backup yang berhasil di-restore menutup check `backup_restore`, bukan izin deployment atau migrasi.
+
 ## D-KNOW-001 — GitHub documentation and AI agent continuity
 
 - **Status:** Knowledge checkpoint dalam PR dokumentasi; pusat private lintas-repo belum disiapkan.

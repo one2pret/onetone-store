@@ -1,6 +1,6 @@
 # CURRENT STATUS — OneTone Commerce Production Readiness
 
-**Diperbarui:** 2026-12-08 (checkpoint dokumentasi); **source GitHub diverifikasi:** `main=fb338ff2a5e5ab18aed475e1987be89c6d5d4b77`, `production=372c671f26c8c350fc7a6b742fce8869df9a33b9`, sebelum PR knowledge ini. Status runtime bukan dibaca langsung oleh agent.
+**Diperbarui:** 2026-12-09 (audit host production pertama via GitHub Actions); sebelumnya 2026-12-08 (checkpoint dokumentasi); **source GitHub diverifikasi:** `main=fb338ff2a5e5ab18aed475e1987be89c6d5d4b77`, `production=372c671f26c8c350fc7a6b742fce8869df9a33b9`, sebelum PR knowledge ini. Status runtime bukan dibaca langsung oleh agent.
 
 ## Kesimpulan operasional
 
@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | Hentikan legacy auto-deploy production | **SOURCE PASS** | [PR #102](https://github.com/one2pret/onetone-store/pull/102) merged ke `production`. |
 | Script host auditor read-only | **SOURCE PASS** | [PR #103](https://github.com/one2pret/onetone-store/pull/103) merged ke `main`; script, static tests dan runbook ada. Belum membuktikan instalasi di VPS. |
-| Workflow GitHub Actions auditor manual | **SOURCE PASS** | [PR #104](https://github.com/one2pret/onetone-store/pull/104) merged ke `main`; memerlukan Environment `production-audit`, forced-command SSH, key khusus, host key pin dan approval. Tidak ada bukti workflow sukses menjalankan host audit melalui SSH dalam checkpoint ini. |
+| Workflow GitHub Actions auditor manual | **RUNTIME PASS (2026-12-09)** | [PR #104](https://github.com/one2pret/onetone-store/pull/104) merged ke `main`; bootstrap VPS selesai dan [run 48272763778](https://github.com/one2pret/onetone-store/actions/runs/48272763778) berhasil menjalankan host audit melalui SSH forced-command. Hasil audit `UNVERIFIED` (5 check), lihat bagian di bawah. |
 | VPS production, app, DB dan resource | **OPERATOR REPORTED, INITIAL PASS** | Audit manual user bertanggal 2026-12-04: app running, MySQL healthy, sumber daya memadai saat itu. Tidak membuktikan health checkout. Data identitas server rinci disimpan di kanal privat, bukan repo ini. |
 | Backup/restore production | **UNVERIFIED** | Direktori release-evidence yang diharapkan tidak ditemukan saat audit manual; backup di tempat lain belum disangkal/dibuktikan; restore rehearsal belum tersedia. |
 | Riwayat migrasi dan parity DB production | **UNVERIFIED** | Butuh readonly DB identity dan pemeriksaan jurnal/checkpoint/schema sebelum keputusan migrasi. |
@@ -28,13 +28,33 @@
 
 ## Pekerjaan berikutnya (urut dan dengan approval)
 
-1. **Selesaikan bootstrap auditor** pada VPS melalui operator: pasang script root-owned hasil review, akun `auditbot` tanpa Docker-group, forced-command SSH, dedicated ED25519 key dan pinned server host key; Environment `production-audit` dibatasi `main` dengan reviewer jika tersedia. `ONETONE_AUDIT_SETUP_APPROVED` harus `false` sampai selesai.
-2. **Jalankan GitHub Actions audit** manual dari `main`. Simpan hanya status/status code dan GitHub run URL. Exit code 3 = UNVERIFIED, bukan lulus go-live. Jangan memasukkan private key ke chat.
-3. **Production DB Preflight v0.2**: pemeriksaan SELECT-only atas riwayat migrasi, checkpoint dan skema; snapshot sumber dan clone disposable. Tidak menjalankan migrator terhadap DB production.
-4. **Backup + restore rehearsal** dengan checksum dan penilaian kompatibilitas aplikasi lama/baru serta prosedur rollback; pisahkan otorisasi backup dari deployment.
+1. ~~**Selesaikan bootstrap auditor**~~ — **SELESAI 2026-12-09** (lihat bagian *Audit host production pertama* di bawah).
+2. ~~**Jalankan GitHub Actions audit**~~ — **SELESAI 2026-12-09**, hasil `UNVERIFIED` (exit 3) sesuai harapan.
+3. **Backup + restore rehearsal** (dimajukan sebelum DB preflight, lihat [`D-REL-005`](DECISIONS.md)) dengan checksum, restore ke container sekali-pakai tanpa network, dan pencocokan jumlah baris per tabel; pisahkan otorisasi backup dari deployment.
+4. **Production DB Preflight v0.2**: pemeriksaan SELECT-only atas riwayat migrasi, checkpoint dan skema dengan identitas DB khusus read-only; snapshot sumber dan clone disposable. Tidak menjalankan migrator terhadap DB production.
 5. **Checkout hardening** web dan API: trusted quote, inventori/stock & voucher/points transactional consistency, order/invoice recovery, Xendit PAID/EXPIRED idempotency, Biteship booking/tracking. UAT TEST pada staging.
 6. **Controlled release** manual dengan immutable image digest, environment approval, smoke checks, lalu hanya setelah owner mengizinkan: satu order/pembayaran dan pengiriman LIVE yang terkontrol.
 7. **Soft launch website dahulu**, mobile rollout setelah API/checkout auth dan perangkat Android lulus UAT; terbitkan laporan owner berbasis evidence.
+
+Gate kecil yang bisa disisipkan kapan saja: audit `external_auto_deploy` (cron/watchtower/hook eksternal) dan `healthcheck` untuk container app di `docker-compose.prod.yml`.
+## Audit host production pertama — 2026-12-09
+
+**GITHUB VERIFIED.** Bootstrap operator selesai: script auditor root-owned (checksum cocok dengan `scripts/production-readiness-audit.sh` di `main`), user `auditbot` tanpa password dan tanpa grup docker/sudo, `authorized_keys` `restrict,command=...`, sudoers satu perintah, sshd `Match User auditbot` tanpa forwarding/TTY. Fingerprint host key ED25519 dicocokkan secara independen antara output VPS dan keyscan sebelum disimpan sebagai secret. Uji negatif dari workstation operator: perintah arbitrer tetap hanya menjalankan auditor; stdio forwarding ke port DB ditolak (`administratively prohibited`).
+
+Environment `production-audit`: required reviewer pemilik repo (self-review diizinkan karena developer tunggal), deployment branch hanya `main`, admin bypass dimatikan.
+
+[Run 48272763778](https://github.com/one2pret/onetone-store/actions/runs/48272763778) (manual, di-approve pemilik): job `success`, auditor `RESULT | UNVERIFIED` (exit 3).
+
+| Check | Hasil |
+| --- | --- |
+| `host_identity`, `local_docker_guard`, `production_compose`, `onetone-app`, `onetone-db`, `compose_network`, `disk_usage` (39%) | PASS |
+| `app_healthcheck` | UNVERIFIED — container app belum punya healthcheck |
+| `backup_restore` | UNVERIFIED — bukti backup dan restore belum ada |
+| `db_schema_migrations` | UNVERIFIED — perlu DB preflight SELECT-only terpisah |
+| `xendit_biteship_live` | UNVERIFIED — perlu verifikasi dashboard provider |
+| `external_auto_deploy` | UNVERIFIED — cron/watchtower/hook eksternal belum diaudit |
+
+Job hijau berarti audit **berhasil dieksekusi**, bukan izin go-live. Status LIVE tetap **NO-GO**.
 
 ## Cara agent melanjutkan
 
