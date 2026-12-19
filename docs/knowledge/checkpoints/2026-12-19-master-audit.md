@@ -32,7 +32,7 @@ Temuan lama yang tetap berlaku: checkout legacy tidak atomic dan melaporkan suks
 
 - Tidak membuat repo knowledge baru; knowledge teknis tetap di `docs/knowledge/` sesuai `D-KNOW-001`.
 - Menambah [`MASTER_INVENTORY.md`](../MASTER_INVENTORY.md) (`INV-001`) dan [`ROADMAP.md`](../ROADMAP.md) (`ROAD-001`) alih-alih membuat semua file yang diminta brief sebagai file kosong. Gap dicatat di inventory bagian 9.
-- Task P0 pertama yang dikerjakan: `SEC-CHK-001` di branch terpisah dengan draft PR. Tidak ada merge, deploy, perubahan staging/production, perubahan setting repo, atau akses provider.
+- Task P0 pertama yang dikerjakan: `SEC-CHK-001` di branch `fix/checkout-trusted-shipping-price-v01`, draft [PR #107](https://github.com/one2pret/onetone-store/pull/107) (lokal: 96 file / 829 test PASS). Tidak ada merge, deploy, perubahan staging/production, perubahan setting repo, atau akses provider.
 
 ## 4. Status kesiapan
 

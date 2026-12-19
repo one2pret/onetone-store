@@ -21,7 +21,7 @@
 | Xendit dan Biteship LIVE | **UNVERIFIED** | Aktivasi kredensial, webhook delivery, booking kurir, refund/expiry, dan order fulfillment nyata memerlukan UAT/approval tersendiri. |
 | Checkout production web + API | **HARDENING REQUIRED** | Jalur lama punya transaksi terpisah, pricing/stock dan invoice failure risks; lihat [audit checkout](../checkout-production-preflight-v01.md). |
 | Mobile production transactions | **NOT APPROVED** | Read-only beta bukan bukti checkout Android LIVE; cek status saat ini langsung pada repo private `one2pret/onetone-mobile`. |
-| Ongkir server-trusted di checkout legacy (web + `POST /api/orders`) | **FAIL (source)** | Ditemukan 2026-12-19 (`SEC-CHK-001`): nilai ongkir dari client dipakai untuk total, di `main` dan `production`. Perbaikan dalam draft PR, belum merged/deploy. |
+| Ongkir server-trusted di checkout legacy (web + `POST /api/orders`) | **FAIL (source)** | Ditemukan 2026-12-19 (`SEC-CHK-001`): nilai ongkir dari client dipakai untuk total, di `main` dan `production`. Perbaikan di draft [PR #107](https://github.com/one2pret/onetone-store/pull/107), belum merged/deploy. |
 | Webhook Xendit legacy, transisi terminal | **HARDENING REQUIRED** | `PAY-WH-001`: belum ada penjagaan PAID setelah EXPIRED / EXPIRED setelah PAID dan cek nominal. |
 | Proteksi branch `main`/`production` | **NOT CONFIGURED (API)** | `GOV-BP-001`; perlu setting owner. |
 
