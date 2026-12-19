@@ -80,6 +80,14 @@ vi.mock('@/lib/affiliate/attribution', () => ({
   resolveAffiliateAttribution: vi.fn().mockResolvedValue(null),
 }));
 
+const trustedShipping = {
+  ok: true as const,
+  shipping: { courierName: 'JNE Reguler', courierCompany: 'jne', courierType: 'reg', price: 15000 },
+};
+vi.mock('@/lib/checkout/legacy-trusted-shipping', () => ({
+  resolveLegacyCheckoutShipping: vi.fn(),
+}));
+
 import {
   getUserOrders,
   getOrder,
@@ -94,6 +102,7 @@ import {
   getOrderTracking,
 } from '@/app/actions/orders';
 import { db } from '@/lib/db';
+import { resolveLegacyCheckoutShipping } from '@/lib/checkout/legacy-trusted-shipping';
 
 describe('Order Server Actions', () => {
   beforeEach(() => {
@@ -104,6 +113,7 @@ describe('Order Server Actions', () => {
     mockInsertReturn.mockReset().mockReturnValue([{ insertId: 1 }]);
     mockUpdateReturn.mockReset().mockReturnValue(undefined);
     mockDeleteReturn.mockReset().mockReturnValue(undefined);
+    (resolveLegacyCheckoutShipping as any).mockReset().mockResolvedValue(trustedShipping);
   });
 
   describe('getUserOrders', () => {
@@ -445,6 +455,83 @@ describe('Order Server Actions', () => {
 
       await createOrder(null, makeCheckoutFormData());
       expect(db.delete).toHaveBeenCalled();
+    });
+
+    function mockCheckoutReads() {
+      mockSelectReturn.mockReturnValueOnce([{
+        id: 1, userId: 2, recipientName: 'John', phone: '081234567890',
+        address: 'Jl. Test', detail: null, latitude: '-6.2', longitude: '106.8',
+      }]);
+      mockSelectReturn.mockReturnValueOnce([
+        {
+          cart_items: { id: 1, userId: 2, productId: 1, quantity: 1 },
+          products: { id: 1, name: 'Earbuds', price: '299000.00', weight: 500, image: null },
+        },
+      ]);
+    }
+
+    it('passes the form selection to the server quote, scoped to the session user and address', async () => {
+      mockCheckoutReads();
+      mockSelectReturn.mockReturnValueOnce([{ email: 'john@example.com' }]);
+
+      await createOrder(null, makeCheckoutFormData({ courierPrice: '15000' }));
+      expect(resolveLegacyCheckoutShipping).toHaveBeenCalledWith(2, 1, {
+        courierCompany: 'jne', courierType: 'reg', courierPrice: '15000',
+      });
+    });
+
+    it('rejects a tampered or stale courier price before writing any order', async () => {
+      (resolveLegacyCheckoutShipping as any).mockResolvedValueOnce({
+        ok: false, status: 409, code: 'rate_changed',
+        error: 'Tarif pengiriman berubah. Pilih ulang kurir sebelum membayar.',
+      });
+      mockCheckoutReads();
+
+      const result = await createOrder(null, makeCheckoutFormData({ courierPrice: '1' }));
+      expect(result).toMatchObject({ success: false, code: 'rate_changed' });
+      expect(result.error).toContain('Tarif');
+      expect(db.insert).not.toHaveBeenCalled();
+      expect(db.transaction).not.toHaveBeenCalled();
+    });
+
+    it('rejects a negative courier price before writing any order', async () => {
+      (resolveLegacyCheckoutShipping as any).mockResolvedValueOnce({
+        ok: false, status: 400, code: 'invalid_courier_selection', error: 'Pilihan kurir tidak valid.',
+      });
+      mockCheckoutReads();
+
+      const result = await createOrder(null, makeCheckoutFormData({ courierPrice: '-500000' }));
+      expect(result.success).toBe(false);
+      expect(db.insert).not.toHaveBeenCalled();
+    });
+
+    it('charges and stores the server-quoted shipping price and courier, not the form values', async () => {
+      (resolveLegacyCheckoutShipping as any).mockResolvedValueOnce({
+        ok: true,
+        shipping: { courierName: 'JNE Reguler', courierCompany: 'jne', courierType: 'reg', price: 18000 },
+      });
+      mockCheckoutReads();
+      mockSelectReturn.mockReturnValueOnce([{ email: 'john@example.com' }]);
+      const valuesSpy: unknown[] = [];
+      mockDbInsert.mockImplementation(() => {
+        const chain = mockChainFn(mockInsertReturn);
+        chain.values = vi.fn((v: unknown) => { valuesSpy.push(v); return chain; });
+        return chain;
+      });
+
+      const result = await createOrder(null, makeCheckoutFormData({
+        courierName: 'Spoofed', courierPrice: '18000',
+      }));
+      mockDbInsert.mockImplementation(() => mockChainFn(mockInsertReturn));
+
+      expect(result.success).toBe(true);
+      const orderRow = valuesSpy.find((v: any) => v && v.orderNumber) as any;
+      expect(orderRow.shippingCost).toBe('18000');
+      expect(orderRow.total).toBe(String(299000 + 18000));
+      const shippingRow = valuesSpy.find((v: any) => v && v.courierCompany) as any;
+      expect(shippingRow).toMatchObject({ courierName: 'JNE Reguler', courierCompany: 'jne', price: '18000' });
+      const { createInvoice } = await import('@/lib/xendit');
+      expect(createInvoice).toHaveBeenCalledWith(expect.objectContaining({ amount: 299000 + 18000 }));
     });
   });
 

@@ -10,6 +10,7 @@ import { getApiUser } from '@/lib/api-auth';
 import { generateOrderNumber } from '@/lib/utils';
 import { validateStock, deductStock } from '@/lib/stock';
 import { createInvoice } from '@/lib/xendit';
+import { resolveLegacyCheckoutShipping } from '@/lib/checkout/legacy-trusted-shipping';
 import { createInternalCustomerEmail } from '@/lib/registration-utils';
 import { z } from 'zod';
 import { resolveProductPrice } from '@/lib/product-pricing';
@@ -64,10 +65,12 @@ export async function GET(request: Request) {
 
 const createOrderSchema = z.object({
   addressId: z.number({ required_error: 'addressId wajib diisi' }),
+  // Kept for backward compatibility; the stored name comes from the server quote.
   courierName: z.string().min(1, 'courierName wajib diisi'),
   courierCompany: z.string().min(1, 'courierCompany wajib diisi'),
   courierType: z.string().min(1, 'courierType wajib diisi'),
-  courierPrice: z.number().min(0),
+  // Selection echo only: must equal the fresh server quote, never charged as-is.
+  courierPrice: z.number().int().min(0),
   notes: z.string().optional().nullable(),
 });
 
@@ -89,7 +92,7 @@ export async function POST(request: Request) {
       );
     }
 
-    const { addressId, courierName, courierCompany, courierType, courierPrice, notes } = validated.data;
+    const { addressId, notes } = validated.data;
 
     // 1. Validate address ownership
     const addressRows = await db.select().from(addresses)
@@ -117,6 +120,20 @@ export async function POST(request: Request) {
         { status: 400 },
       );
     }
+
+    // 2b. Server-trusted shipping: re-quote Biteship from server-owned state.
+    const trustedShipping = await resolveLegacyCheckoutShipping(user.id, addressId, {
+      courierCompany: validated.data.courierCompany,
+      courierType: validated.data.courierType,
+      courierPrice: validated.data.courierPrice,
+    });
+    if (!trustedShipping.ok) {
+      return NextResponse.json(
+        { success: false, error: trustedShipping.error, code: trustedShipping.code },
+        { status: trustedShipping.status },
+      );
+    }
+    const { courierName, courierCompany, courierType, price: courierPrice } = trustedShipping.shipping;
 
     // 3. Validate stock
     const stockItems = cart.map(row => ({

@@ -22,6 +22,7 @@ import { releaseVoucherReservation } from '@/lib/user-vouchers';
 import { validateVoucher } from '@/app/actions/voucher';
 import { canReadOrderDetail, canUseLegacyXenditOrderSync } from '@/lib/checkout/order-detail-policy';
 import { isSandboxOrder, SANDBOX_LEGACY_BLOCKED_MESSAGE } from '@/lib/checkout/sandbox-legacy-guard';
+import { resolveLegacyCheckoutShipping } from '@/lib/checkout/legacy-trusted-shipping';
 
 // Helper: get orders with items
 async function queryOrdersWithItems(orderRows: any[]) {
@@ -45,10 +46,13 @@ export async function createOrder(prevState: any, formData: FormData) {
 
   const userId = Number(session.user.id);
   const addressId = Number(formData.get('addressId'));
-  const courierName = formData.get('courierName') as string || '';
-  const courierCompany = formData.get('courierCompany') as string || '';
-  const courierType = formData.get('courierType') as string || '';
-  const courierPrice = Number(formData.get('courierPrice') || 0);
+  // Courier fields are only a selection. The charged price comes from a
+  // fresh server quote (resolveLegacyCheckoutShipping), never from the form.
+  const courierSelection = {
+    courierCompany: formData.get('courierCompany'),
+    courierType: formData.get('courierType'),
+    courierPrice: formData.get('courierPrice'),
+  };
   const notes = (formData.get('notes') as string) || '';
   const voucherCode = ((formData.get('voucherCode') as string) || '').trim().toUpperCase() || null;
   const pointsToRedeem = Math.max(0, Number(formData.get('pointsToRedeem') || 0));
@@ -72,6 +76,13 @@ export async function createOrder(prevState: any, formData: FormData) {
     if (cartRows.length === 0) {
       return { success: false, error: 'Keranjang kosong' };
     }
+
+    // 2b. Server-trusted shipping: re-quote Biteship from server-owned state.
+    const trustedShipping = await resolveLegacyCheckoutShipping(userId, addressId, courierSelection);
+    if (!trustedShipping.ok) {
+      return { success: false, error: trustedShipping.error, code: trustedShipping.code };
+    }
+    const { courierName, courierCompany, courierType, price: courierPrice } = trustedShipping.shipping;
 
     // 3. Validate stock (per variant jika ada, fallback ke produk)
     const stockItems = cartRows.map(row => ({
