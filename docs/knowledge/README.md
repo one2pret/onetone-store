@@ -7,8 +7,11 @@
 1. [Status terkini](CURRENT_STATUS.md) — status rilis, blocker dan langkah berikutnya.
 2. [Checkpoint keamanan rilis PR #102–104](checkpoints/2026-12-08-pr102-104-production-readiness.md) — fakta, keputusan, UAT, bukti, risiko dan handoff.
 3. [Keputusan arsitektur dan rilis](DECISIONS.md) — alasan kebijakan yang harus dipertahankan.
-4. [Aturan agent](../../AGENTS.md) — protokol melanjutkan development dan memperbarui knowledge.
-5. [Panduan GitHub audit](../runbooks/production-audit-github-actions-v01.md), [panduan host auditor](../runbooks/production-readiness-auditor-v01.md), dan [gate release terkontrol](../checkout/atomic-voucher-controlled-release.md).
+4. [Register kerja dan roadmap P0–P4](ROADMAP.md) — item, status, otoritas, dependensi, next action.
+5. [Master inventory](MASTER_INVENTORY.md) — repo, branch, PR, workflow, jalur checkout, kontrak API mobile, gap knowledge.
+6. [Checkpoint audit master 2026-12-19](checkpoints/2026-12-19-master-audit.md) — temuan terbaru dan handoff.
+7. [Aturan agent](../../AGENTS.md) — protokol melanjutkan development dan memperbarui knowledge.
+8. [Panduan GitHub audit](../runbooks/production-audit-github-actions-v01.md), [panduan host auditor](../runbooks/production-readiness-auditor-v01.md), dan [gate release terkontrol](../checkout/atomic-voucher-controlled-release.md).
 
 ## Pembagian knowledge antar repository
 
