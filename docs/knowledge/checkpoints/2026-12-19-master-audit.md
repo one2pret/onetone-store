@@ -41,6 +41,6 @@ Temuan lama yang tetap berlaku: checkout legacy tidak atomic dan melaporkan suks
 ## 5. Handoff
 
 1. Baca [ROADMAP](../ROADMAP.md) untuk urutan kerja dan otoritas tiap item.
-2. Cek status draft PR `SEC-CHK-001` dan CI-nya sebelum mulai `CHK-ATOM-001`.
+2. `SEC-CHK-001` merged ke `main` 2026-12-21 lewat PR #107 (belum deploy). Item kode berikutnya: `CHK-ATOM-001`.
 3. Item `OPS-PROD-001`, `SEC-AUTH-001`, `GOV-BP-001`, `OPS-BKP-001` menunggu owner/operator.
 4. Perbarui baris register (ID stabil) ketika status berubah; jangan menulis register baru.
