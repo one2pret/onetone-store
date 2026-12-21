@@ -1,4 +1,4 @@
-/** Pure validation only. Not yet wired into POST /api/orders. */
+/** Pure validation. Used by the fresh quote service for sandbox and legacy checkout. */
 export type CourierSelection = {
   courierCompany: string;
   courierType: string;
