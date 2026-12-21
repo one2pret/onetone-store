@@ -5,9 +5,9 @@ import { db } from '@/lib/db';
 import {
   orders, orderItems, cartItems, products, productVariants, users,
   orderStatusLogs, addresses, shippings, shippingHistories, invoices,
-  memberships, memberTiers, pointsLedger, affiliateClicks, userVouchers,
+  memberships, memberTiers,
 } from '@/lib/db/schema';
-import { eq, desc, sql, and } from 'drizzle-orm';
+import { eq, desc, sql } from 'drizzle-orm';
 import { isFreeShippingEligible, calculateRedeemAmount } from '@/lib/membership-utils';
 import { auth } from '@/lib/auth';
 import { revalidatePath } from 'next/cache';
@@ -23,6 +23,10 @@ import { validateVoucher } from '@/app/actions/voucher';
 import { canReadOrderDetail, canUseLegacyXenditOrderSync } from '@/lib/checkout/order-detail-policy';
 import { isSandboxOrder, SANDBOX_LEGACY_BLOCKED_MESSAGE } from '@/lib/checkout/sandbox-legacy-guard';
 import { resolveLegacyCheckoutShipping } from '@/lib/checkout/legacy-trusted-shipping';
+import {
+  commitLegacyOrderAtomically, issueLegacyOrderInvoice, LegacyCheckoutRejected,
+  type LegacyCheckoutLine,
+} from '@/lib/checkout/legacy-order-commit';
 
 // Helper: get orders with items
 async function queryOrdersWithItems(orderRows: any[]) {
@@ -168,168 +172,93 @@ export async function createOrder(prevState: any, formData: FormData) {
     // lihat lib/order-status.ts untuk lifecycle komisi setelah order paid/delivered.
     const attribution = await resolveAffiliateAttribution(userId);
 
-    // 5. Create order + deduct points (atomic transaction)
-    let orderId: number;
-    await db.transaction(async (tx) => {
-      const [result] = await tx.insert(orders).values({
-        userId,
+    // 5. CHK-ATOM-001: order, voucher reservation, points debit, affiliate
+    // click, items, shipping, stock and cart clear in ONE transaction.
+    const lines: LegacyCheckoutLine[] = cartRows.map((row) => {
+      const pricing = resolveProductPrice({
+        ...row.products!,
+        priceModifier: row.product_variants?.priceModifier,
+        variantSalePriceOverride: row.product_variants?.salePriceOverride,
+      }, pricingNow);
+      const variant = row.product_variants;
+      return {
+        productId: row.cart_items.productId,
+        variantId: row.cart_items.variantId ?? null,
+        quantity: row.cart_items.quantity ?? 1,
+        productName: row.products!.name,
+        productImage: row.products!.image,
+        variantLabel: variant ? `${variant.size} / ${variant.color}` : null,
+        unitPrice: pricing.finalPrice,
+        regularPrice: pricing.regularPrice,
+        productDiscountAmount: pricing.discountAmount,
+      };
+    });
+
+    const { orderId } = await commitLegacyOrderAtomically({
+      userId,
+      orderNumber,
+      order: {
         storeId: 1,
         voucherId,
-        orderNumber,
-        status: 'waiting_payment',
-        subtotal: String(subtotal),
-        discountAmount: String(discountAmount),
+        subtotal,
+        discountAmount,
         pointsRedeemed: validatedPointsToRedeem,
-        shippingCost: String(actualShippingCost),
-        total: String(total),
+        shippingCost: actualShippingCost,
+        total,
         affiliateId: attribution?.affiliateId ?? null,
         affiliateCode: attribution?.affiliateCode ?? null,
         affiliateLinkId: attribution?.affiliateLinkId ?? null,
         affiliateClickId: attribution?.affiliateClickId ?? null,
-        willExpiredAt: sql`NOW() + INTERVAL 24 HOUR`,
         shippingName: address.recipientName,
         shippingPhone: address.phone,
         shippingAddress: address.address,
         notes: notes || null,
-      });
-      orderId = Number(result.insertId);
-
-      if (userVoucherId) {
-        const [reservation] = await tx.update(userVouchers).set({
-          status: 'reserved',
-          reservedOrderId: orderId,
-          reservedAt: pricingNow,
-        }).where(and(
-          eq(userVouchers.id, userVoucherId),
-          eq(userVouchers.userId, userId),
-          eq(userVouchers.status, 'available'),
-        ));
-        if ((reservation as { affectedRows?: number }).affectedRows !== 1) {
-          throw new Error('VOUCHER_RESERVATION_CONFLICT');
-        }
-      }
-
-      // Deduct points immediately — restore on EXPIRED webhook
-      if (validatedPointsToRedeem > 0 && membership) {
-        const membershipId = membership.memberships.id;
-        const newPoints = (membership.memberships.points ?? 0) - validatedPointsToRedeem;
-        await tx.update(memberships)
-          .set({ points: newPoints })
-          .where(eq(memberships.id, membershipId));
-        await tx.insert(pointsLedger).values({
-          membershipId,
-          orderId,
-          delta: -validatedPointsToRedeem,
-          reason: 'order_redeem',
-        });
-      }
+      },
+      lines,
+      shipping: {
+        recipientName: address.recipientName,
+        phone: address.phone,
+        address: address.address,
+        addressDetail: address.detail,
+        latitude: address.latitude,
+        longitude: address.longitude,
+        courierName,
+        courierCompany,
+        courierType,
+        price: courierPrice,
+      },
+      userVoucherId,
+      pointsDebit: validatedPointsToRedeem > 0 && membership
+        ? { membershipId: membership.memberships.id, points: validatedPointsToRedeem }
+        : null,
+      now: pricingNow,
     });
 
-    orderId = orderId!;
-
-    // 5b. Tandai affiliate_clicks jadi converted — cuma kalau klik lewat /r/[slug]
-    // (ada clickId beneran). Klik lewat ?ref= (proxy.ts) tidak punya row klik sendiri.
-    if (attribution?.affiliateClickId) {
-      await db.update(affiliateClicks)
-        .set({ convertedOrderId: orderId, convertedAt: sql`NOW()` })
-        .where(eq(affiliateClicks.id, attribution.affiliateClickId));
-    }
-
-    // 6. Create order items — simpan variantId + variantLabel (snapshot)
-    await db.insert(orderItems).values(
-      cartRows.map((row) => {
-        const pricing = resolveProductPrice({
-          ...row.products!,
-          priceModifier: row.product_variants?.priceModifier,
-          variantSalePriceOverride: row.product_variants?.salePriceOverride,
-        }, pricingNow);
-        const unitPrice = pricing.finalPrice;
-        const qty = row.cart_items.quantity ?? 1;
-        const variant = row.product_variants;
-        const variantLabel = variant ? `${variant.size} / ${variant.color}` : null;
-
-        return {
-          orderId,
-          productId: row.cart_items.productId,
-          variantId: row.cart_items.variantId ?? null,
-          productName: row.products!.name,
-          productImage: row.products!.image,
-          variantLabel,
-          price: String(unitPrice),
-          regularPrice: String(pricing.regularPrice),
-          productDiscountAmount: String(pricing.discountAmount),
-          quantity: qty,
-          subtotal: String(unitPrice * qty),
-        };
-      })
-    );
-
-    // 7. Create shipping record
-    await db.insert(shippings).values({
+    // 6. Xendit invoice AFTER commit. A failure voids the order and is
+    // reported as a failure, never as a successful checkout.
+    const userRows = await db.select().from(users)
+      .where(eq(users.id, userId)).limit(1);
+    const invoiceResult = await issueLegacyOrderInvoice({
       orderId,
-      recipientName: address.recipientName,
-      phone: address.phone,
-      address: address.address,
-      addressDetail: address.detail,
-      latitude: address.latitude,
-      longitude: address.longitude,
-      courierName,
-      courierCompany,
-      courierType,
-      price: String(courierPrice),
+      userId,
+      orderNumber,
+      total,
+      payerEmail: userRows[0]?.email || '',
     });
-
-    // 8. Deduct stock (variant atau produk)
-    await deductStock(
-      cartRows.map(row => ({
-        productId: row.cart_items.productId,
-        variantId: row.cart_items.variantId ?? undefined,
-        quantity: row.cart_items.quantity ?? 1,
-      })),
-      orderId,
-    );
-
-    // 9. Clear cart
-    await db.delete(cartItems).where(eq(cartItems.userId, userId));
-
-    // 10. Create Xendit invoice
-    let paymentUrl: string | undefined;
-    try {
-      const userRows = await db.select().from(users)
-        .where(eq(users.id, userId)).limit(1);
-      const userEmail = userRows[0]?.email || '';
-
-      const invoice = await createInvoice({
-        externalId: orderNumber,
-        amount: total,
-        payerEmail: userEmail,
-        description: `Pembayaran order ${orderNumber}`,
-        orderId,
-      });
-
-      paymentUrl = invoice.invoiceUrl;
-
-      await db.insert(invoices).values({
-        orderId,
-        xenditId: invoice.id,
-        invoiceUrl: invoice.invoiceUrl,
-        amount: String(total),
-        status: 'pending',
-        expiredAt: new Date(invoice.expiryDate),
-      });
-    } catch (xenditError) {
-      console.error('Xendit invoice creation failed:', xenditError);
-    }
 
     revalidatePath('/orders');
     revalidatePath('/cart');
 
-    return { success: true, orderId, paymentUrl };
-  } catch (error) {
-    console.error('Create order error:', error);
-    if (error instanceof Error && error.message === 'VOUCHER_RESERVATION_CONFLICT') {
-      return { success: false, error: 'Voucher sedang digunakan pada pesanan lain. Muat ulang checkout.' };
+    if (!invoiceResult.ok) {
+      return { success: false, error: invoiceResult.message, code: invoiceResult.code };
     }
+
+    return { success: true, orderId, paymentUrl: invoiceResult.paymentUrl };
+  } catch (error) {
+    if (error instanceof LegacyCheckoutRejected) {
+      return { success: false, error: error.message, code: error.code };
+    }
+    console.error('Create order error:', error);
     return { success: false, error: 'Gagal membuat order' };
   }
 }

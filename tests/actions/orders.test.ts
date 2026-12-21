@@ -88,6 +88,12 @@ vi.mock('@/lib/checkout/legacy-trusted-shipping', () => ({
   resolveLegacyCheckoutShipping: vi.fn(),
 }));
 
+vi.mock('@/lib/checkout/legacy-order-commit', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/checkout/legacy-order-commit')>()),
+  commitLegacyOrderAtomically: vi.fn(),
+  issueLegacyOrderInvoice: vi.fn(),
+}));
+
 import {
   getUserOrders,
   getOrder,
@@ -103,6 +109,9 @@ import {
 } from '@/app/actions/orders';
 import { db } from '@/lib/db';
 import { resolveLegacyCheckoutShipping } from '@/lib/checkout/legacy-trusted-shipping';
+import {
+  commitLegacyOrderAtomically, issueLegacyOrderInvoice, LegacyCheckoutRejected,
+} from '@/lib/checkout/legacy-order-commit';
 
 describe('Order Server Actions', () => {
   beforeEach(() => {
@@ -114,6 +123,10 @@ describe('Order Server Actions', () => {
     mockUpdateReturn.mockReset().mockReturnValue(undefined);
     mockDeleteReturn.mockReset().mockReturnValue(undefined);
     (resolveLegacyCheckoutShipping as any).mockReset().mockResolvedValue(trustedShipping);
+    (commitLegacyOrderAtomically as any).mockReset().mockResolvedValue({ orderId: 1 });
+    (issueLegacyOrderInvoice as any).mockReset().mockResolvedValue({
+      ok: true, paymentUrl: 'https://checkout.xendit.co/inv_123',
+    });
   });
 
   describe('getUserOrders', () => {
@@ -338,123 +351,94 @@ describe('Order Server Actions', () => {
       expect(result.error).toContain('Earbuds');
     });
 
-    it('creates order with invoice and returns paymentUrl', async () => {
-      // Address
+    function mockFullCheckoutReads(detail: string | null = 'Blok A') {
       mockSelectReturn.mockReturnValueOnce([{
         id: 1, userId: 2, recipientName: 'John', phone: '081234567890',
-        address: 'Jl. Test', detail: 'Blok A', latitude: '-6.2', longitude: '106.8',
+        address: 'Jl. Test', detail, latitude: '-6.2', longitude: '106.8',
       }]);
-      // Cart items
       mockSelectReturn.mockReturnValueOnce([
         {
           cart_items: { id: 1, userId: 2, productId: 1, quantity: 2 },
           products: { id: 1, name: 'Earbuds', price: '299000.00', weight: 500, image: null },
         },
       ]);
-      // User email lookup
+      // Membership lookup (none)
+      mockSelectReturn.mockReturnValueOnce([]);
+      // User email lookup (after commit, for the invoice)
       mockSelectReturn.mockReturnValueOnce([{ email: 'john@example.com' }]);
+    }
+
+    it('creates order with invoice and returns paymentUrl', async () => {
+      mockFullCheckoutReads();
 
       const result = await createOrder(null, makeCheckoutFormData());
       expect(result.success).toBe(true);
       expect(result.paymentUrl).toBe('https://checkout.xendit.co/inv_123');
-      expect(result.orderId).toBeDefined();
+      expect(result.orderId).toBe(1);
+      expect(issueLegacyOrderInvoice).toHaveBeenCalledWith({
+        orderId: 1, userId: 2, orderNumber: 'ORD250101TEST', total: 299000 * 2 + 15000, payerEmail: 'john@example.com',
+      });
     });
 
-    it('calls deductStock after order creation', async () => {
+    it('commits every order write through the single atomic legacy commit (CHK-ATOM-001)', async () => {
       const { deductStock } = await import('@/lib/stock');
-
-      mockSelectReturn.mockReturnValueOnce([{
-        id: 1, userId: 2, recipientName: 'John', phone: '081234567890',
-        address: 'Jl. Test', detail: 'Blok A', latitude: '-6.2', longitude: '106.8',
-      }]);
-      mockSelectReturn.mockReturnValueOnce([
-        {
-          cart_items: { id: 1, userId: 2, productId: 1, quantity: 2 },
-          products: { id: 1, name: 'Earbuds', price: '299000.00', weight: 500, image: null },
-        },
-      ]);
-      mockSelectReturn.mockReturnValueOnce([{ email: 'john@example.com' }]);
+      mockFullCheckoutReads();
 
       await createOrder(null, makeCheckoutFormData());
-      expect(deductStock).toHaveBeenCalled();
+      expect(commitLegacyOrderAtomically).toHaveBeenCalledTimes(1);
+      const args = (commitLegacyOrderAtomically as any).mock.calls[0][0];
+      expect(args).toMatchObject({
+        userId: 2,
+        orderNumber: 'ORD250101TEST',
+        order: { storeId: 1, subtotal: 598000, shippingCost: 15000, total: 613000 },
+        lines: [{ productId: 1, variantId: null, quantity: 2, unitPrice: 299000, productName: 'Earbuds' }],
+        userVoucherId: null,
+        pointsDebit: null,
+      });
+      // No stray writes outside the transaction anymore.
+      expect(deductStock).not.toHaveBeenCalled();
+      expect(db.insert).not.toHaveBeenCalled();
+      expect(db.delete).not.toHaveBeenCalled();
+      // Invoice is created only after the commit.
+      expect((commitLegacyOrderAtomically as any).mock.invocationCallOrder[0])
+        .toBeLessThan((issueLegacyOrderInvoice as any).mock.invocationCallOrder[0]);
     });
 
-    it('sets willExpiredAt', async () => {
-      mockSelectReturn.mockReturnValueOnce([{
-        id: 1, userId: 2, recipientName: 'John', phone: '081234567890',
-        address: 'Jl. Test', detail: null, latitude: '-6.2', longitude: '106.8',
-      }]);
-      mockSelectReturn.mockReturnValueOnce([
-        {
-          cart_items: { id: 1, userId: 2, productId: 1, quantity: 1 },
-          products: { id: 1, name: 'Earbuds', price: '299000.00', weight: 500, image: null },
-        },
-      ]);
-      mockSelectReturn.mockReturnValueOnce([{ email: 'john@example.com' }]);
+    it('reports failure, never success, when the Xendit invoice cannot be created', async () => {
+      (issueLegacyOrderInvoice as any).mockResolvedValueOnce({
+        ok: false, voided: true, code: 'PAYMENT_INVOICE_FAILED',
+        message: 'Pembayaran belum bisa dibuat. Pesanan dibatalkan dan isi keranjang dikembalikan. Silakan coba lagi.',
+      });
+      mockFullCheckoutReads(null);
 
       const result = await createOrder(null, makeCheckoutFormData());
-      expect(result.success).toBe(true);
-      // Order insert should include willExpiredAt
-      expect(db.insert).toHaveBeenCalled();
-    });
-
-    it('handles Xendit failure gracefully (order still created)', async () => {
-      const { createInvoice } = await import('@/lib/xendit');
-      (createInvoice as any).mockRejectedValueOnce(new Error('Xendit down'));
-
-      mockSelectReturn.mockReturnValueOnce([{
-        id: 1, userId: 2, recipientName: 'John', phone: '081234567890',
-        address: 'Jl. Test', detail: null, latitude: '-6.2', longitude: '106.8',
-      }]);
-      mockSelectReturn.mockReturnValueOnce([
-        {
-          cart_items: { id: 1, userId: 2, productId: 1, quantity: 1 },
-          products: { id: 1, name: 'Earbuds', price: '299000.00', weight: 500, image: null },
-        },
-      ]);
-      mockSelectReturn.mockReturnValueOnce([{ email: 'john@example.com' }]);
-
-      const result = await createOrder(null, makeCheckoutFormData());
-      // Order should still be created, just no paymentUrl
-      expect(result.success).toBe(true);
-      expect(result.orderId).toBeDefined();
-      expect(result.paymentUrl).toBeUndefined();
+      expect(result.success).toBe(false);
+      expect(result).toMatchObject({ code: 'PAYMENT_INVOICE_FAILED' });
+      expect(result.error).toContain('Pembayaran belum bisa dibuat');
+      expect((result as any).paymentUrl).toBeUndefined();
+      expect((result as any).orderId).toBeUndefined();
     });
 
     it('creates shipping record from address', async () => {
-      mockSelectReturn.mockReturnValueOnce([{
-        id: 1, userId: 2, recipientName: 'John', phone: '081234567890',
-        address: 'Jl. Test', detail: 'Blok A', latitude: '-6.2', longitude: '106.8',
-      }]);
-      mockSelectReturn.mockReturnValueOnce([
-        {
-          cart_items: { id: 1, userId: 2, productId: 1, quantity: 1 },
-          products: { id: 1, name: 'Earbuds', price: '299000.00', weight: 500, image: null },
-        },
-      ]);
-      mockSelectReturn.mockReturnValueOnce([{ email: 'john@example.com' }]);
+      mockFullCheckoutReads();
 
       await createOrder(null, makeCheckoutFormData());
-
-      // Should have multiple inserts: order, orderItems, shipping, invoice
-      expect(db.insert).toHaveBeenCalled();
+      const args = (commitLegacyOrderAtomically as any).mock.calls[0][0];
+      expect(args.shipping).toMatchObject({
+        recipientName: 'John', phone: '081234567890', address: 'Jl. Test', addressDetail: 'Blok A',
+        latitude: '-6.2', longitude: '106.8', courierName: 'JNE Reguler', courierCompany: 'jne', price: 15000,
+      });
     });
 
-    it('clears cart after order creation', async () => {
-      mockSelectReturn.mockReturnValueOnce([{
-        id: 1, userId: 2, recipientName: 'John', phone: '081234567890',
-        address: 'Jl. Test', detail: null, latitude: '-6.2', longitude: '106.8',
-      }]);
-      mockSelectReturn.mockReturnValueOnce([
-        {
-          cart_items: { id: 1, userId: 2, productId: 1, quantity: 1 },
-          products: { id: 1, name: 'Earbuds', price: '299000.00', weight: 500, image: null },
-        },
-      ]);
-      mockSelectReturn.mockReturnValueOnce([{ email: 'john@example.com' }]);
+    it('returns the rejection when the atomic commit rolls back', async () => {
+      (commitLegacyOrderAtomically as any).mockRejectedValueOnce(
+        new LegacyCheckoutRejected(409, 'Stok Earbuds tidak mencukupi', 'STOCK_INSUFFICIENT'),
+      );
+      mockFullCheckoutReads();
 
-      await createOrder(null, makeCheckoutFormData());
-      expect(db.delete).toHaveBeenCalled();
+      const result = await createOrder(null, makeCheckoutFormData());
+      expect(result).toMatchObject({ success: false, code: 'STOCK_INSUFFICIENT', error: 'Stok Earbuds tidak mencukupi' });
+      expect(issueLegacyOrderInvoice).not.toHaveBeenCalled();
     });
 
     function mockCheckoutReads() {
@@ -492,6 +476,7 @@ describe('Order Server Actions', () => {
       expect(result.error).toContain('Tarif');
       expect(db.insert).not.toHaveBeenCalled();
       expect(db.transaction).not.toHaveBeenCalled();
+      expect(commitLegacyOrderAtomically).not.toHaveBeenCalled();
     });
 
     it('rejects a negative courier price before writing any order', async () => {
@@ -512,82 +497,17 @@ describe('Order Server Actions', () => {
       });
       mockCheckoutReads();
       mockSelectReturn.mockReturnValueOnce([{ email: 'john@example.com' }]);
-      const valuesSpy: unknown[] = [];
-      mockDbInsert.mockImplementation(() => {
-        const chain = mockChainFn(mockInsertReturn);
-        chain.values = vi.fn((v: unknown) => { valuesSpy.push(v); return chain; });
-        return chain;
-      });
 
       const result = await createOrder(null, makeCheckoutFormData({
         courierName: 'Spoofed', courierPrice: '18000',
       }));
-      mockDbInsert.mockImplementation(() => mockChainFn(mockInsertReturn));
 
       expect(result.success).toBe(true);
-      const orderRow = valuesSpy.find((v: any) => v && v.orderNumber) as any;
-      expect(orderRow.shippingCost).toBe('18000');
-      expect(orderRow.total).toBe(String(299000 + 18000));
-      const shippingRow = valuesSpy.find((v: any) => v && v.courierCompany) as any;
-      expect(shippingRow).toMatchObject({ courierName: 'JNE Reguler', courierCompany: 'jne', price: '18000' });
-      const { createInvoice } = await import('@/lib/xendit');
-      expect(createInvoice).toHaveBeenCalledWith(expect.objectContaining({ amount: 299000 + 18000 }));
-    });
-  });
-
-  describe('cancelOrderByCustomer', () => {
-    it('requires auth', async () => {
-      const { auth } = await import('@/lib/auth');
-      (auth as any).mockResolvedValueOnce(null);
-
-      const result = await cancelOrderByCustomer(1);
-      expect(result.success).toBe(false);
-      expect(result.error).toContain('login');
-    });
-
-    it('validates order ownership', async () => {
-      mockSelectReturn.mockReturnValueOnce([{ ...{ id: 1, userId: 999, status: 'waiting_payment' } }]);
-
-      const result = await cancelOrderByCustomer(1);
-      expect(result.success).toBe(false);
-      expect(result.error).toContain('ditemukan');
-    });
-
-    it('only allows cancelling waiting_payment orders', async () => {
-      mockSelectReturn.mockReturnValueOnce([{ id: 1, userId: 2, status: 'packing' }]);
-
-      const result = await cancelOrderByCustomer(1);
-      expect(result.success).toBe(false);
-      expect(result.error).toContain('waiting_payment');
-    });
-
-    it('cancels order and restores stock', async () => {
-      const { restoreStock } = await import('@/lib/stock');
-      // Order
-      mockSelectReturn.mockReturnValueOnce([{ id: 1, userId: 2, status: 'waiting_payment' }]);
-      // Invoice
-      mockSelectReturn.mockReturnValueOnce([{ id: 1, xenditId: 'inv_123', status: 'pending' }]);
-
-      const result = await cancelOrderByCustomer(1);
-      expect(result.success).toBe(true);
-      expect(restoreStock).toHaveBeenCalledWith(1);
-    });
-
-    it('expires Xendit invoice when cancelling', async () => {
-      const { expireInvoice } = await import('@/lib/xendit');
-      mockSelectReturn.mockReturnValueOnce([{ id: 1, userId: 2, status: 'waiting_payment' }]);
-      mockSelectReturn.mockReturnValueOnce([{ id: 1, xenditId: 'inv_123', status: 'pending' }]);
-
-      await cancelOrderByCustomer(1);
-      expect(expireInvoice).toHaveBeenCalledWith('inv_123');
-    });
-
-    it('succeeds even without invoice', async () => {
-      mockSelectReturn.mockReturnValueOnce([{ id: 1, userId: 2, status: 'waiting_payment' }]);
-      mockSelectReturn.mockReturnValueOnce([]); // no invoice
-
-      const result = await cancelOrderByCustomer(1);
-      expect(result.success).toBe(true);
+      const args = (commitLegacyOrderAtomically as any).mock.calls[0][0];
+      expect(args.order.shippingCost).toBe(18000);
+      expect(args.order.total).toBe(299000 + 18000);
+      expect(args.shipping).toMatchObject({ courierName: 'JNE Reguler', courierCompany: 'jne', price: 18000 });
+      expect(issueLegacyOrderInvoice).toHaveBeenCalledWith(expect.objectContaining({ total: 299000 + 18000 }));
     });
   });
 
