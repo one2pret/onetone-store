@@ -1,6 +1,6 @@
 # CURRENT STATUS — OneTone Commerce Production Readiness
 
-**Diperbarui:** 2026-12-19 (audit master Store + Mobile, checkpoint [`REL-002`](checkpoints/2026-12-19-master-audit.md)); sebelumnya 2026-12-09 (audit host production pertama via GitHub Actions). **Source GitHub diverifikasi 2026-12-19:** `main=acba7aeefc18288295c46c04a136df84b35bc915`, `production=372c671f26c8c350fc7a6b742fce8869df9a33b9`. Status runtime bukan dibaca langsung oleh agent.
+**Diperbarui:** 2026-12-24 (checkpoint [`REL-003`](checkpoints/2026-12-24-transaction-integrity.md): empat draft PR integritas transaksi, `main=ed3a031`, `production=372c671`); sebelumnya 2026-12-19 (audit master Store + Mobile, checkpoint [`REL-002`](checkpoints/2026-12-19-master-audit.md)); sebelumnya 2026-12-09 (audit host production pertama via GitHub Actions). **Source GitHub diverifikasi 2026-12-19:** `main=acba7aeefc18288295c46c04a136df84b35bc915`, `production=372c671f26c8c350fc7a6b742fce8869df9a33b9`. Status runtime bukan dibaca langsung oleh agent.
 
 **Register kerja P0–P4:** [ROADMAP.md](ROADMAP.md). **Inventaris repo, branch, workflow, API:** [MASTER_INVENTORY.md](MASTER_INVENTORY.md).
 
@@ -22,7 +22,7 @@
 | Checkout production web + API | **HARDENING REQUIRED** | Jalur lama punya transaksi terpisah, pricing/stock dan invoice failure risks; lihat [audit checkout](../checkout-production-preflight-v01.md). |
 | Mobile production transactions | **NOT APPROVED** | Read-only beta bukan bukti checkout Android LIVE; cek status saat ini langsung pada repo private `one2pret/onetone-mobile`. |
 | Ongkir server-trusted di checkout legacy (web + `POST /api/orders`) | **FIXED DI `main`, BELUM DEPLOY** | Ditemukan 2026-12-19 (`SEC-CHK-001`). [PR #107](https://github.com/one2pret/onetone-store/pull/107) merged ke `main` 2026-12-21 (`0137ae6`). Source `production` dan runtime yang berjalan masih memakai nilai ongkir dari client sampai rilis terkendali. |
-| Webhook Xendit legacy, transisi terminal | **HARDENING REQUIRED** | `PAY-WH-001`: belum ada penjagaan PAID setelah EXPIRED / EXPIRED setelah PAID dan cek nominal. |
+| Integritas pembayaran, checkout, dan webhook legacy | **TESTED, BELUM MERGE** | `CHK-ATOM-001` ([#109](https://github.com/one2pret/onetone-store/pull/109)), `SEC-AUTHZ-001` dan `SEC-WH-002` ([#110](https://github.com/one2pret/onetone-store/pull/110)), `PAY-WH-001` ([#111](https://github.com/one2pret/onetone-store/pull/111)). Runtime tidak berubah sampai rilis terkendali. |
 | Proteksi branch `main`/`production` | **NOT CONFIGURED (API)** | `GOV-BP-001`; perlu setting owner. |
 
 ## Status branch dan deployment
