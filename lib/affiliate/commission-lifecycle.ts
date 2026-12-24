@@ -2,7 +2,7 @@
 // Hook komisi ditempel ke transisi order yang sudah ada (webhook Xendit/Bitship,
 // cancel action) — bukan di lib/order-status.ts karena file itu sengaja pure
 // (validasi transisi doang, tanpa DB). Lihat docs/devs/dev-affiliates/affiliate-module-plan.md §4.3.
-import { db } from '@/lib/db';
+import { db, type DbExecutor } from '@/lib/db';
 import { orders, orderItems, products, affiliates, affiliateCommissions, affiliateSettings } from '@/lib/db/schema';
 import { eq, and, inArray, sql } from 'drizzle-orm';
 import { resolveRate, calculateCommission, getDefaultRatePercent } from '@/lib/affiliate/commission';
@@ -13,19 +13,19 @@ import type { AffiliateTier } from '@/lib/affiliate/commission';
  * Bikin satu baris affiliate_commissions per order_item, status 'pending'.
  * No-op kalau order tidak punya affiliateId (tidak ada attribution).
  */
-export async function createCommissionsForOrder(orderId: number): Promise<void> {
-  const order = await db.select().from(orders).where(eq(orders.id, orderId)).limit(1).then((r) => r[0] ?? null);
+export async function createCommissionsForOrder(orderId: number, executor: DbExecutor = db): Promise<void> {
+  const order = await executor.select().from(orders).where(eq(orders.id, orderId)).limit(1).then((r) => r[0] ?? null);
   if (!order || !order.affiliateId) return;
 
-  const affiliate = await db.select().from(affiliates).where(eq(affiliates.id, order.affiliateId)).limit(1).then((r) => r[0] ?? null);
+  const affiliate = await executor.select().from(affiliates).where(eq(affiliates.id, order.affiliateId)).limit(1).then((r) => r[0] ?? null);
   if (!affiliate || affiliate.status !== 'active') return;
 
   // Guard idempotency — kalau sudah pernah dibuat (webhook retry), jangan dobel.
-  const existing = await db.select({ id: affiliateCommissions.id }).from(affiliateCommissions)
+  const existing = await executor.select({ id: affiliateCommissions.id }).from(affiliateCommissions)
     .where(eq(affiliateCommissions.orderId, orderId)).limit(1);
   if (existing.length > 0) return;
 
-  const items = await db.select().from(orderItems)
+  const items = await executor.select().from(orderItems)
     .leftJoin(products, eq(orderItems.productId, products.id))
     .where(eq(orderItems.orderId, orderId));
 
@@ -33,7 +33,7 @@ export async function createCommissionsForOrder(orderId: number): Promise<void> 
 
   const orderSubtotal = Number(order.subtotal);
   const orderDiscount = Number(order.discountAmount ?? 0);
-  const fallbackRate = await getDefaultRatePercent();
+  const fallbackRate = await getDefaultRatePercent(executor);
 
   for (const row of items) {
     const item = row.order_items;
@@ -48,12 +48,12 @@ export async function createCommissionsForOrder(orderId: number): Promise<void> 
       productId: item.productId,
       categoryId: product?.categoryId ?? null,
       tier: affiliate.tier as AffiliateTier,
-    });
+    }, executor);
     const { ratePercent, amount } = calculateCommission(baseAmount, rule, fallbackRate);
 
     if (amount <= 0) continue;
 
-    await db.insert(affiliateCommissions).values({
+    await executor.insert(affiliateCommissions).values({
       affiliateId: affiliate.id,
       orderId,
       orderItemId: item.id,
@@ -71,12 +71,12 @@ export async function createCommissionsForOrder(orderId: number): Promise<void> 
  * Dipanggil saat order transisi -> delivered. Komisi pending order ini pindah ke
  * 'holding' dengan holdUntil = now + holdPeriodDays (dari affiliate_settings).
  */
-export async function holdCommissionsForOrder(orderId: number): Promise<void> {
-  const settings = await db.select({ holdPeriodDays: affiliateSettings.holdPeriodDays })
+export async function holdCommissionsForOrder(orderId: number, executor: DbExecutor = db): Promise<void> {
+  const settings = await executor.select({ holdPeriodDays: affiliateSettings.holdPeriodDays })
     .from(affiliateSettings).limit(1).then((r) => r[0] ?? null);
   const holdPeriodDays = settings?.holdPeriodDays ?? 7;
 
-  await db.update(affiliateCommissions)
+  await executor.update(affiliateCommissions)
     .set({
       status: 'holding',
       holdUntil: sql`DATE_ADD(NOW(), INTERVAL ${holdPeriodDays} DAY)`,
@@ -92,8 +92,12 @@ export async function holdCommissionsForOrder(orderId: number): Promise<void> {
  * pending/holding untuk order ini di-reject — TIDAK dihapus, cuma ganti status
  * (ledger, bukan angka yang di-update/dihapus).
  */
-export async function rejectCommissionsForOrder(orderId: number, reason: string): Promise<void> {
-  await db.update(affiliateCommissions)
+export async function rejectCommissionsForOrder(
+  orderId: number,
+  reason: string,
+  executor: DbExecutor = db,
+): Promise<void> {
+  await executor.update(affiliateCommissions)
     .set({
       status: 'rejected',
       rejectedAt: sql`NOW()`,

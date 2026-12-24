@@ -39,7 +39,7 @@ export async function GET(
     // Fetch related data in parallel
     const [items, invoiceRows, shippingRows] = await Promise.all([
       db.select().from(orderItems).where(eq(orderItems.orderId, orderId)),
-      db.select().from(invoices).where(eq(invoices.orderId, orderId)),
+      db.select().from(invoices).where(eq(invoices.orderId, orderId)).orderBy(desc(invoices.id)),
       db.select().from(shippings).where(eq(shippings.orderId, orderId)).limit(1),
     ]);
 

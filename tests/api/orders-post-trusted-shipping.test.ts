@@ -37,7 +37,6 @@ vi.mock('@/lib/api-auth', () => ({
 
 vi.mock('@/lib/stock', () => ({
   validateStock: vi.fn(() => Promise.resolve({ valid: true, errors: [] })),
-  deductStock: vi.fn(),
 }));
 
 vi.mock('@/lib/xendit', () => ({
@@ -52,11 +51,17 @@ vi.mock('@/lib/checkout/legacy-trusted-shipping', () => ({
   resolveLegacyCheckoutShipping: vi.fn(),
 }));
 
+vi.mock('@/lib/checkout/legacy-order-commit', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/checkout/legacy-order-commit')>()),
+  commitLegacyOrderAtomically: vi.fn(),
+  issueLegacyOrderInvoice: vi.fn(),
+}));
+
 import { POST } from '@/app/api/orders/route';
 import { db } from '@/lib/db';
 import { createInvoice } from '@/lib/xendit';
-import { deductStock } from '@/lib/stock';
 import { resolveLegacyCheckoutShipping } from '@/lib/checkout/legacy-trusted-shipping';
+import { commitLegacyOrderAtomically, issueLegacyOrderInvoice } from '@/lib/checkout/legacy-order-commit';
 
 const body = {
   addressId: 1,
@@ -92,6 +97,10 @@ describe('POST /api/orders — server-trusted shipping', () => {
     vi.clearAllMocks();
     insertedValues.length = 0;
     mockSelectReturn.mockReset().mockReturnValue([]);
+    vi.mocked(commitLegacyOrderAtomically).mockReset().mockResolvedValue({ orderId: 7 });
+    vi.mocked(issueLegacyOrderInvoice).mockReset().mockResolvedValue({
+      ok: true, paymentUrl: 'https://checkout.xendit.co/inv_1',
+    });
   });
 
   it('rejects a stale or tampered price with 409 and writes nothing', async () => {
@@ -104,8 +113,8 @@ describe('POST /api/orders — server-trusted shipping', () => {
     expect(res.status).toBe(409);
     expect(await res.json()).toMatchObject({ success: false, code: 'rate_changed' });
     expect(db.insert).not.toHaveBeenCalled();
-    expect(deductStock).not.toHaveBeenCalled();
     expect(createInvoice).not.toHaveBeenCalled();
+    expect(commitLegacyOrderAtomically).not.toHaveBeenCalled();
   });
 
   it('rejects a negative or fractional price at validation', async () => {
@@ -142,10 +151,27 @@ describe('POST /api/orders — server-trusted shipping', () => {
       courierCompany: 'jne', courierType: 'reg', courierPrice: 12000,
     });
 
-    const orderRow = (insertedValues as Row[]).find(v => v && v.orderNumber);
-    expect(orderRow).toMatchObject({ shippingCost: '12000', total: String(200000 + 12000) });
-    const shippingRow = (insertedValues as Row[]).find(v => v && v.courierCompany);
-    expect(shippingRow).toMatchObject({ courierName: 'JNE Reguler', price: '12000' });
-    expect(createInvoice).toHaveBeenCalledWith(expect.objectContaining({ amount: 212000 }));
+    const args = vi.mocked(commitLegacyOrderAtomically).mock.calls[0][0];
+    expect(args.order).toMatchObject({ shippingCost: 12000, total: 200000 + 12000 });
+    expect(args.shipping).toMatchObject({ courierName: 'JNE Reguler', price: 12000 });
+    expect(issueLegacyOrderInvoice).toHaveBeenCalledWith(expect.objectContaining({ total: 212000 }));
+    expect((await res.json()).data.paymentUrl).toBe('https://checkout.xendit.co/inv_1');
+  });
+
+  it('returns 502 with no order data when the Xendit invoice fails (CHK-ATOM-001)', async () => {
+    vi.mocked(resolveLegacyCheckoutShipping).mockResolvedValueOnce({
+      ok: true,
+      shipping: { courierName: 'JNE Reguler', courierCompany: 'jne', courierType: 'reg', price: 12000 },
+    });
+    vi.mocked(issueLegacyOrderInvoice).mockResolvedValueOnce({
+      ok: false, voided: true, code: 'PAYMENT_INVOICE_FAILED', message: 'Pembayaran belum bisa dibuat.',
+    });
+    mockOwnedAddressAndCart();
+
+    const res = await post({ ...body, courierPrice: 12000 });
+    expect(res.status).toBe(502);
+    const json = await res.json();
+    expect(json).toMatchObject({ success: false, code: 'PAYMENT_INVOICE_FAILED' });
+    expect(json.data).toBeUndefined();
   });
 });

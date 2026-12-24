@@ -1,5 +1,5 @@
 // lib/affiliate/commission.ts
-import { db } from '@/lib/db';
+import { db, type DbExecutor } from '@/lib/db';
 import { commissionRules, affiliateSettings } from '@/lib/db/schema';
 import { eq, and, or } from 'drizzle-orm';
 import type { CommissionRule } from '@/lib/db/schema';
@@ -62,7 +62,10 @@ export function resolveRateFromRules(
 /**
  * Versi yang fetch rule aktif dari DB lalu resolusi. Dipanggil dari flow order.
  */
-export async function resolveRate(params: RateResolutionParams): Promise<CommissionRule | null> {
+export async function resolveRate(
+  params: RateResolutionParams,
+  executor: DbExecutor = db,
+): Promise<CommissionRule | null> {
   // Ambil semua rule yang berpotensi relevan: global + tier selalu diambil,
   // category/product cuma diambil kalau param-nya ada. Filter final (periode, match
   // persis) dikerjakan di resolveRateFromRules — query ini sengaja longgar.
@@ -71,7 +74,7 @@ export async function resolveRate(params: RateResolutionParams): Promise<Commiss
   if (params.categoryId != null) conditions.push(eq(commissionRules.scope, 'category'));
   if (params.productId != null) conditions.push(eq(commissionRules.scope, 'product'));
 
-  const rules = await db.select().from(commissionRules)
+  const rules = await executor.select().from(commissionRules)
     .where(and(
       eq(commissionRules.isActive, true),
       or(...conditions)
@@ -110,8 +113,8 @@ export function calculateCommission(
  * Ambil default rate dari affiliate_settings (singleton row id=1) — dipakai sebagai
  * fallback terakhir kalau tidak ada rule yang match sama sekali.
  */
-export async function getDefaultRatePercent(): Promise<number> {
-  const rows = await db.select({ defaultRatePercent: affiliateSettings.defaultRatePercent })
+export async function getDefaultRatePercent(executor: DbExecutor = db): Promise<number> {
+  const rows = await executor.select({ defaultRatePercent: affiliateSettings.defaultRatePercent })
     .from(affiliateSettings)
     .limit(1);
   return rows[0] ? Number(rows[0].defaultRatePercent) : 5;

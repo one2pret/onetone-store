@@ -14,19 +14,20 @@ import { toast } from 'sonner';
 interface Props {
   orderId: number;
   currentStatus: string;
-  adminId: string;
 }
 
-export function StatusUpdateForm({ orderId, currentStatus, adminId }: Props) {
+export function StatusUpdateForm({ orderId, currentStatus }: Props) {
   const router = useRouter();
   const [loading, setLoading] = useState(false);
 
-  // Filter out 'cancelled' — admin uses dedicated CancelOrderButton for full cancel flow
-  const nextStatuses = getNextStatuses(currentStatus).filter(s => s !== 'cancelled');
+  // 'cancelled' has its own CancelOrderButton; 'waiting_payment' (reopen an expired
+  // order) needs stock and a new invoice, so only the customer's repay can do it.
+  const nextStatuses = getNextStatuses(currentStatus)
+    .filter(s => s !== 'cancelled' && s !== 'waiting_payment');
 
   async function handleStatusChange(newStatus: string) {
     setLoading(true);
-    const result = await changeOrderStatus(orderId, newStatus, `admin:${adminId}`);
+    const result = await changeOrderStatus(orderId, newStatus);
     if (!result.success) {
       toast.error(result.error || 'Gagal update status');
     } else {
@@ -39,7 +40,7 @@ export function StatusUpdateForm({ orderId, currentStatus, adminId }: Props) {
   if (nextStatuses.length === 0) {
     return (
       <p className="text-sm text-slate-500">
-        Status <strong>{getStatusLabel(currentStatus)}</strong> adalah status akhir.
+        Status <strong>{getStatusLabel(currentStatus)}</strong> tidak bisa diubah dari sini.
       </p>
     );
   }

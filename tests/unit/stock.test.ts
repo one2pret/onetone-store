@@ -11,6 +11,7 @@ const mockChain = (returnFn = mockSelectReturn) => {
   chain.set = vi.fn().mockReturnValue(chain);
   chain.values = vi.fn().mockReturnValue(chain);
   chain.limit = vi.fn().mockReturnValue(chain);
+  chain.for = vi.fn().mockReturnValue(chain);
   chain.then = (resolve: any) => resolve(returnFn());
   chain.catch = () => chain;
   return chain;
@@ -24,7 +25,7 @@ vi.mock('@/lib/db', () => ({
   },
 }));
 
-import { deductStock, restoreStock, validateStock } from '@/lib/stock';
+import { restoreStock, validateStock } from '@/lib/stock';
 import { db } from '@/lib/db';
 
 describe('Stock Management', () => {
@@ -35,37 +36,15 @@ describe('Stock Management', () => {
     mockInsertReturn.mockReturnValue(undefined);
   });
 
-  describe('deductStock', () => {
-    it('deducts stock for multiple items', async () => {
-      mockSelectReturn
-        .mockReturnValueOnce([{ id: 10 }])
-        .mockReturnValueOnce([{ id: 101, quantity: 10, reserved: 0 }])
-        .mockReturnValueOnce([{ id: 10 }])
-        .mockReturnValueOnce([{ id: 102, quantity: 10, reserved: 0 }]);
-      await deductStock([
-        { productId: 1, quantity: 2 },
-        { productId: 2, quantity: 3 },
-      ]);
-
-      expect(db.update).toHaveBeenCalledTimes(4);
-    });
-
-    it('does nothing for empty items', async () => {
-      await deductStock([]);
-      expect(db.update).not.toHaveBeenCalled();
-    });
-  });
-
   describe('restoreStock', () => {
     it('restores stock from order items', async () => {
       mockSelectReturn
         .mockReturnValueOnce([{ productId: 1, quantity: 2 }, { productId: 3, quantity: 1 }])
         .mockReturnValueOnce([{ id: 10 }])
         .mockReturnValueOnce([{ id: 101, quantity: 8, reserved: 0 }])
-        .mockReturnValueOnce([{ id: 10 }])
         .mockReturnValueOnce([{ id: 103, quantity: 9, reserved: 0 }]);
 
-      await restoreStock(1);
+      await restoreStock(1, db);
 
       expect(db.select).toHaveBeenCalled();
       expect(db.update).toHaveBeenCalledTimes(4);
@@ -74,7 +53,7 @@ describe('Stock Management', () => {
     it('does nothing when order has no items', async () => {
       mockSelectReturn.mockReturnValue([]);
 
-      await restoreStock(999);
+      await restoreStock(999, db);
 
       expect(db.select).toHaveBeenCalled();
       expect(db.update).not.toHaveBeenCalled();

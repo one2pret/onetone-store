@@ -10,11 +10,11 @@
 
 | PR | ID register | Isi | Status |
 | --- | --- | --- | --- |
-| [#109](https://github.com/one2pret/onetone-store/pull/109) | `CHK-ATOM-001` | Checkout legacy satu transaksi; kegagalan invoice membatalkan pesanan | Draft, TESTED |
+| [#109](https://github.com/one2pret/onetone-store/pull/109) | `CHK-ATOM-001` | Checkout legacy satu transaksi; kegagalan invoice membatalkan pesanan | MERGED_NOT_DEPLOYED (lewat merge #114, `9d474bb`) |
 | [#110](https://github.com/one2pret/onetone-store/pull/110) | `SEC-AUTHZ-001`, `SEC-WH-002` | Peran admin, cron, token API, webhook kurir | MERGED_NOT_DEPLOYED (owner merge ke `main` 15:48 UTC, `325107f`) |
-| [#111](https://github.com/one2pret/onetone-store/pull/111) | `PAY-WH-001` | Satu layanan penyelesaian pembayaran; memuat #109 dan #110 | Draft, TESTED |
+| [#111](https://github.com/one2pret/onetone-store/pull/111) | `PAY-WH-001` | Satu layanan penyelesaian pembayaran; memuat #109 dan #110 | MERGED_NOT_DEPLOYED (lewat merge #114, `9d474bb`) |
 | [#112](https://github.com/one2pret/onetone-store/pull/112) | `API-MOB-001` | Varian, katalog stabil, aturan keranjang, hapus akun | Draft, TESTED |
-| [#114](https://github.com/one2pret/onetone-store/pull/114) | `VCH-QUOTA-001`, `PTS-CAP-001`, `AFF-PAY-001` | Batas voucher, poin, payout afiliasi; di atas #111 | Draft, TESTED |
+| [#114](https://github.com/one2pret/onetone-store/pull/114) | `VCH-QUOTA-001`, `PTS-CAP-001`, `AFF-PAY-001` | Batas voucher, poin, payout afiliasi; di atas #111 | MERGED_NOT_DEPLOYED (lewat merge #114, `9d474bb`) |
 
 PR #102–#108 sudah merged. Merge #110 memicu workflow build pada `main`, yang hanya menerbitkan image; job deploy staging hanya berjalan lewat dispatch manual, dan `production` tetap `372c671`. Tidak ada deployment, migrasi, perubahan flag, atau perubahan setting pada sesi ini.
 
@@ -35,7 +35,7 @@ PR #102–#108 sudah merged. Merge #110 memicu workflow build pada `main`, yang 
 
 ## 4. Handoff
 
-1. Urutan merge: #111 (memuat seluruh commit #109), lalu #114. #112 berdiri sendiri. #109 sendiri konflik dengan `main` pada `pr-checks.yml` dan tidak perlu di-merge terpisah. Pakai merge commit, bukan squash.
+1. #109, #110, #111, #114 sudah merged ke `main`. #112 berdiri sendiri dan masih terbuka.
 2. Setelah merge: UAT staging dengan Xendit TEST dan Biteship sandbox sebelum rencana `REL-PROMO-001`.
 3. Pekerjaan kode berikutnya: `OPS-HC-001`, `CI-LOCK-001`.
 4. Menunggu owner: `OPS-PROD-001`, `SEC-AUTH-001`, `GOV-BP-001`, `OPS-BKP-001`, `BIZ-REFUND-001`, `LEGAL-001`.

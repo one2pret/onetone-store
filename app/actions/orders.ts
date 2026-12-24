@@ -4,25 +4,45 @@
 import { db } from '@/lib/db';
 import {
   orders, orderItems, cartItems, products, productVariants, users,
-  orderStatusLogs, addresses, shippings, shippingHistories, invoices,
-  memberships, memberTiers, pointsLedger, affiliateClicks, userVouchers,
+  orderStatusLogs, addresses, shippings, shippingHistories,
+  memberships, memberTiers,
 } from '@/lib/db/schema';
-import { eq, desc, sql, and } from 'drizzle-orm';
-import { isFreeShippingEligible, calculateRedeemAmount } from '@/lib/membership-utils';
+import { eq, desc, sql } from 'drizzle-orm';
+import { isFreeShippingEligible, POINTS_REDEEM_VALUE } from '@/lib/membership-utils';
 import { auth } from '@/lib/auth';
 import { revalidatePath } from 'next/cache';
 import { generateOrderNumber } from '@/lib/utils';
 import { validateStatusTransition } from '@/lib/order-status';
-import { deductStock, restoreStock, validateStock } from '@/lib/stock';
-import { createInvoice, expireInvoice, getInvoice } from '@/lib/xendit';
+import { validateStock } from '@/lib/stock';
 import { resolveAffiliateAttribution } from '@/lib/affiliate/attribution';
-import { rejectCommissionsForOrder } from '@/lib/affiliate/commission-lifecycle';
+import { holdCommissionsForOrder } from '@/lib/affiliate/commission-lifecycle';
 import { resolveProductPrice } from '@/lib/product-pricing';
-import { releaseVoucherReservation } from '@/lib/user-vouchers';
 import { validateVoucher } from '@/app/actions/voucher';
 import { canReadOrderDetail, canUseLegacyXenditOrderSync } from '@/lib/checkout/order-detail-policy';
 import { isSandboxOrder, SANDBOX_LEGACY_BLOCKED_MESSAGE } from '@/lib/checkout/sandbox-legacy-guard';
+import {
+  cancelPaidLegacyOrder, closeUnpaidLegacyOrder, confirmLegacyPaymentManually, syncLegacyOrderPayment,
+  type CloseUnpaidResult,
+} from '@/lib/checkout/legacy-order-settlement';
+import { repayLegacyOrder } from '@/lib/checkout/legacy-order-repay';
 import { resolveLegacyCheckoutShipping } from '@/lib/checkout/legacy-trusted-shipping';
+import {
+  commitLegacyOrderAtomically, issueLegacyOrderInvoice, LegacyCheckoutRejected,
+  type LegacyCheckoutLine,
+} from '@/lib/checkout/legacy-order-commit';
+
+/** Admin user ID from the session, or null. Every export here is a callable endpoint. */
+async function currentAdminId(): Promise<string | null> {
+  const session = await auth();
+  return session?.user?.id && session.user.role === 'admin' ? session.user.id : null;
+}
+
+const CLOSE_REFUSED_MESSAGE: Record<CloseUnpaidResult, string> = {
+  closed: 'Pesanan sudah ditutup. Muat ulang halaman.',
+  paid: 'Pembayaran pesanan ini sudah diterima. Muat ulang halaman.',
+  not_waiting: 'Status pesanan sudah berubah. Muat ulang halaman.',
+  provider_unavailable: 'Status pembayaran belum bisa dipastikan ke Xendit. Coba lagi beberapa saat lagi.',
+};
 
 // Helper: get orders with items
 async function queryOrdersWithItems(orderRows: any[]) {
@@ -55,7 +75,11 @@ export async function createOrder(prevState: any, formData: FormData) {
   };
   const notes = (formData.get('notes') as string) || '';
   const voucherCode = ((formData.get('voucherCode') as string) || '').trim().toUpperCase() || null;
-  const pointsToRedeem = Math.max(0, Number(formData.get('pointsToRedeem') || 0));
+  const pointsToRedeem = Number(formData.get('pointsToRedeem') || 0);
+
+  if (!Number.isSafeInteger(pointsToRedeem) || pointsToRedeem < 0) {
+    return { success: false, error: 'Jumlah poin tidak valid' };
+  }
 
   try {
     // 1. Validate address
@@ -146,21 +170,26 @@ export async function createOrder(prevState: any, formData: FormData) {
 
     // 4d. Points redemption — validate dan hitung
     let redeemAmount = 0;
-    let validatedPointsToRedeem = 0;
-    if (pointsToRedeem > 0 && membership) {
+    if (pointsToRedeem > 0) {
       if (!voucherAllowsPoints) {
         return { success: false, error: 'Voucher ini tidak dapat digabung dengan penggunaan poin' };
       }
-      const memberPoints = membership.memberships.points ?? 0;
+      const memberPoints = membership?.memberships.points ?? 0;
       if (pointsToRedeem > memberPoints) {
         return { success: false, error: 'Poin tidak cukup' };
       }
       const afterVoucher = subtotal - discountAmount + actualShippingCost;
-      redeemAmount = calculateRedeemAmount(pointsToRedeem, afterVoucher);
-      validatedPointsToRedeem = pointsToRedeem;
+      redeemAmount = pointsToRedeem * POINTS_REDEEM_VALUE;
+      if (redeemAmount > afterVoucher) {
+        return { success: false, error: 'Poin yang dipakai melebihi total belanja' };
+      }
     }
 
     const total = subtotal - discountAmount - redeemAmount + actualShippingCost;
+    // Xendit cannot collect Rp0, so such an order could never be completed.
+    if (total <= 0) {
+      return { success: false, error: 'Total pembayaran harus lebih dari Rp0. Kurangi poin yang dipakai.' };
+    }
     const orderNumber = generateOrderNumber();
 
     // 4e. Attribution affiliate — dibaca dari cookie _otref, sebelum order dibuat.
@@ -168,168 +197,93 @@ export async function createOrder(prevState: any, formData: FormData) {
     // lihat lib/order-status.ts untuk lifecycle komisi setelah order paid/delivered.
     const attribution = await resolveAffiliateAttribution(userId);
 
-    // 5. Create order + deduct points (atomic transaction)
-    let orderId: number;
-    await db.transaction(async (tx) => {
-      const [result] = await tx.insert(orders).values({
-        userId,
+    // 5. CHK-ATOM-001: order, voucher reservation, points debit, affiliate
+    // click, items, shipping, stock and cart clear in ONE transaction.
+    const lines: LegacyCheckoutLine[] = cartRows.map((row) => {
+      const pricing = resolveProductPrice({
+        ...row.products!,
+        priceModifier: row.product_variants?.priceModifier,
+        variantSalePriceOverride: row.product_variants?.salePriceOverride,
+      }, pricingNow);
+      const variant = row.product_variants;
+      return {
+        productId: row.cart_items.productId,
+        variantId: row.cart_items.variantId ?? null,
+        quantity: row.cart_items.quantity ?? 1,
+        productName: row.products!.name,
+        productImage: row.products!.image,
+        variantLabel: variant ? `${variant.size} / ${variant.color}` : null,
+        unitPrice: pricing.finalPrice,
+        regularPrice: pricing.regularPrice,
+        productDiscountAmount: pricing.discountAmount,
+      };
+    });
+
+    const { orderId } = await commitLegacyOrderAtomically({
+      userId,
+      orderNumber,
+      order: {
         storeId: 1,
         voucherId,
-        orderNumber,
-        status: 'waiting_payment',
-        subtotal: String(subtotal),
-        discountAmount: String(discountAmount),
-        pointsRedeemed: validatedPointsToRedeem,
-        shippingCost: String(actualShippingCost),
-        total: String(total),
+        subtotal,
+        discountAmount,
+        pointsRedeemed: pointsToRedeem,
+        shippingCost: actualShippingCost,
+        total,
         affiliateId: attribution?.affiliateId ?? null,
         affiliateCode: attribution?.affiliateCode ?? null,
         affiliateLinkId: attribution?.affiliateLinkId ?? null,
         affiliateClickId: attribution?.affiliateClickId ?? null,
-        willExpiredAt: sql`NOW() + INTERVAL 24 HOUR`,
         shippingName: address.recipientName,
         shippingPhone: address.phone,
         shippingAddress: address.address,
         notes: notes || null,
-      });
-      orderId = Number(result.insertId);
-
-      if (userVoucherId) {
-        const [reservation] = await tx.update(userVouchers).set({
-          status: 'reserved',
-          reservedOrderId: orderId,
-          reservedAt: pricingNow,
-        }).where(and(
-          eq(userVouchers.id, userVoucherId),
-          eq(userVouchers.userId, userId),
-          eq(userVouchers.status, 'available'),
-        ));
-        if ((reservation as { affectedRows?: number }).affectedRows !== 1) {
-          throw new Error('VOUCHER_RESERVATION_CONFLICT');
-        }
-      }
-
-      // Deduct points immediately — restore on EXPIRED webhook
-      if (validatedPointsToRedeem > 0 && membership) {
-        const membershipId = membership.memberships.id;
-        const newPoints = (membership.memberships.points ?? 0) - validatedPointsToRedeem;
-        await tx.update(memberships)
-          .set({ points: newPoints })
-          .where(eq(memberships.id, membershipId));
-        await tx.insert(pointsLedger).values({
-          membershipId,
-          orderId,
-          delta: -validatedPointsToRedeem,
-          reason: 'order_redeem',
-        });
-      }
+      },
+      lines,
+      shipping: {
+        recipientName: address.recipientName,
+        phone: address.phone,
+        address: address.address,
+        addressDetail: address.detail,
+        latitude: address.latitude,
+        longitude: address.longitude,
+        courierName,
+        courierCompany,
+        courierType,
+        price: courierPrice,
+      },
+      userVoucherId,
+      pointsDebit: pointsToRedeem > 0 && membership
+        ? { membershipId: membership.memberships.id, points: pointsToRedeem }
+        : null,
+      now: pricingNow,
     });
 
-    orderId = orderId!;
-
-    // 5b. Tandai affiliate_clicks jadi converted — cuma kalau klik lewat /r/[slug]
-    // (ada clickId beneran). Klik lewat ?ref= (proxy.ts) tidak punya row klik sendiri.
-    if (attribution?.affiliateClickId) {
-      await db.update(affiliateClicks)
-        .set({ convertedOrderId: orderId, convertedAt: sql`NOW()` })
-        .where(eq(affiliateClicks.id, attribution.affiliateClickId));
-    }
-
-    // 6. Create order items — simpan variantId + variantLabel (snapshot)
-    await db.insert(orderItems).values(
-      cartRows.map((row) => {
-        const pricing = resolveProductPrice({
-          ...row.products!,
-          priceModifier: row.product_variants?.priceModifier,
-          variantSalePriceOverride: row.product_variants?.salePriceOverride,
-        }, pricingNow);
-        const unitPrice = pricing.finalPrice;
-        const qty = row.cart_items.quantity ?? 1;
-        const variant = row.product_variants;
-        const variantLabel = variant ? `${variant.size} / ${variant.color}` : null;
-
-        return {
-          orderId,
-          productId: row.cart_items.productId,
-          variantId: row.cart_items.variantId ?? null,
-          productName: row.products!.name,
-          productImage: row.products!.image,
-          variantLabel,
-          price: String(unitPrice),
-          regularPrice: String(pricing.regularPrice),
-          productDiscountAmount: String(pricing.discountAmount),
-          quantity: qty,
-          subtotal: String(unitPrice * qty),
-        };
-      })
-    );
-
-    // 7. Create shipping record
-    await db.insert(shippings).values({
+    // 6. Xendit invoice AFTER commit. A failure voids the order and is
+    // reported as a failure, never as a successful checkout.
+    const userRows = await db.select().from(users)
+      .where(eq(users.id, userId)).limit(1);
+    const invoiceResult = await issueLegacyOrderInvoice({
       orderId,
-      recipientName: address.recipientName,
-      phone: address.phone,
-      address: address.address,
-      addressDetail: address.detail,
-      latitude: address.latitude,
-      longitude: address.longitude,
-      courierName,
-      courierCompany,
-      courierType,
-      price: String(courierPrice),
+      userId,
+      orderNumber,
+      total,
+      payerEmail: userRows[0]?.email || '',
     });
-
-    // 8. Deduct stock (variant atau produk)
-    await deductStock(
-      cartRows.map(row => ({
-        productId: row.cart_items.productId,
-        variantId: row.cart_items.variantId ?? undefined,
-        quantity: row.cart_items.quantity ?? 1,
-      })),
-      orderId,
-    );
-
-    // 9. Clear cart
-    await db.delete(cartItems).where(eq(cartItems.userId, userId));
-
-    // 10. Create Xendit invoice
-    let paymentUrl: string | undefined;
-    try {
-      const userRows = await db.select().from(users)
-        .where(eq(users.id, userId)).limit(1);
-      const userEmail = userRows[0]?.email || '';
-
-      const invoice = await createInvoice({
-        externalId: orderNumber,
-        amount: total,
-        payerEmail: userEmail,
-        description: `Pembayaran order ${orderNumber}`,
-        orderId,
-      });
-
-      paymentUrl = invoice.invoiceUrl;
-
-      await db.insert(invoices).values({
-        orderId,
-        xenditId: invoice.id,
-        invoiceUrl: invoice.invoiceUrl,
-        amount: String(total),
-        status: 'pending',
-        expiredAt: new Date(invoice.expiryDate),
-      });
-    } catch (xenditError) {
-      console.error('Xendit invoice creation failed:', xenditError);
-    }
 
     revalidatePath('/orders');
     revalidatePath('/cart');
 
-    return { success: true, orderId, paymentUrl };
-  } catch (error) {
-    console.error('Create order error:', error);
-    if (error instanceof Error && error.message === 'VOUCHER_RESERVATION_CONFLICT') {
-      return { success: false, error: 'Voucher sedang digunakan pada pesanan lain. Muat ulang checkout.' };
+    if (!invoiceResult.ok) {
+      return { success: false, error: invoiceResult.message, code: invoiceResult.code };
     }
+
+    return { success: true, orderId, paymentUrl: invoiceResult.paymentUrl };
+  } catch (error) {
+    if (error instanceof LegacyCheckoutRejected) {
+      return { success: false, error: error.message, code: error.code };
+    }
+    console.error('Create order error:', error);
     return { success: false, error: 'Gagal membuat order' };
   }
 }
@@ -360,35 +314,10 @@ export async function cancelOrderByCustomer(orderId: number) {
       return { success: false, error: 'Hanya order berstatus waiting_payment yang dapat dibatalkan' };
     }
 
-    const invoiceRows = await db.select().from(invoices)
-      .where(eq(invoices.orderId, orderId)).limit(1);
-
-    if (invoiceRows.length > 0 && invoiceRows[0].xenditId) {
-      try { await expireInvoice(invoiceRows[0].xenditId); } catch { /* continue */ }
-      await db.update(invoices).set({ status: 'cancelled', cancelledAt: new Date() })
-        .where(eq(invoices.id, invoiceRows[0].id));
-    }
-
-    await restoreStock(orderId);
-
-    await db.update(orders).set({
-      status: 'cancelled',
-      cancelledAt: new Date(),
-    }).where(eq(orders.id, orderId));
-
-    await db.insert(orderStatusLogs).values({
-      orderId,
-      fromStatus: 'waiting_payment',
-      toStatus: 'cancelled',
-      changedBy: `user:${userId}`,
-    });
-
-    // Affiliate: no-op (order masih waiting_payment, belum ada commission) — aman dipanggil
-    await rejectCommissionsForOrder(orderId, 'order_cancelled_by_customer');
-    await releaseVoucherReservation(orderId);
-
+    const result = await closeUnpaidLegacyOrder({ orderId, toStatus: 'cancelled', changedBy: `user:${userId}` });
     revalidatePath('/orders');
     revalidatePath('/dashboard/orders');
+    if (result !== 'closed') return { success: false, error: CLOSE_REFUSED_MESSAGE[result] };
     return { success: true };
   } catch (error) {
     console.error('Cancel order error:', error);
@@ -410,89 +339,14 @@ export async function repayOrder(orderId: number): Promise<{
   const userId = Number(session.user.id);
 
   try {
-    const orderRows = await db.select().from(orders)
-      .where(eq(orders.id, orderId)).limit(1);
-
-    if (orderRows.length === 0 || orderRows[0].userId !== userId) {
-      return { success: false, error: 'Order tidak ditemukan' };
-    }
-
-    const order = orderRows[0];
-    if (isSandboxOrder(order.orderNumber)) {
-      return { success: false, error: SANDBOX_LEGACY_BLOCKED_MESSAGE };
-    }
-    const isExpired = order.status === 'expired';
-    const isWaitingNoInvoice = order.status === 'waiting_payment';
-
-    if (!isExpired && !isWaitingNoInvoice) {
-      return { success: false, error: 'Order tidak dapat dibayar' };
-    }
-
-    if (isWaitingNoInvoice) {
-      const existingInvoice = await db.select().from(invoices)
-        .where(eq(invoices.orderId, orderId)).limit(1);
-      if (existingInvoice.length > 0 && existingInvoice[0].invoiceUrl) {
-        return { success: true, paymentUrl: existingInvoice[0].invoiceUrl };
-      }
-    }
-
-    const items = await db.select().from(orderItems)
-      .where(eq(orderItems.orderId, orderId));
-
-    const stockItems = items.map(item => ({
-      productId: item.productId!,
-      variantId: item.variantId ?? undefined,
-      quantity: item.quantity,
-      productName: item.productName,
-    }));
-
-    const userRows = await db.select().from(users)
-      .where(eq(users.id, userId)).limit(1);
-    const userEmail = userRows[0]?.email || '';
-
-    const stockResult = await validateStock(stockItems);
-    if (!stockResult.valid) {
-      return { success: false, error: stockResult.errors.join(', ') };
-    }
-
-    const invoice = await createInvoice({
-      externalId: order.orderNumber!,
-      amount: Number(order.total),
-      payerEmail: userEmail,
-      description: `Pembayaran order ${order.orderNumber}`,
-      orderId,
+    const [user] = await db.select({ email: users.email }).from(users).where(eq(users.id, userId)).limit(1);
+    const { paymentUrl } = await repayLegacyOrder({
+      orderId, userId, payerEmail: user?.email || '', note: 'Pembayaran ulang',
     });
-
-    await db.insert(invoices).values({
-      orderId,
-      xenditId: invoice.id,
-      invoiceUrl: invoice.invoiceUrl,
-      amount: order.total!,
-      status: 'pending',
-      expiredAt: new Date(invoice.expiryDate),
-    });
-
-    if (isExpired) {
-      await db.update(orders).set({
-        status: 'waiting_payment',
-        willExpiredAt: sql`NOW() + INTERVAL 24 HOUR`,
-        expiredAt: null,
-      }).where(eq(orders.id, orderId));
-
-      await deductStock(stockItems.map(i => ({ productId: i.productId, variantId: i.variantId, quantity: i.quantity })), orderId);
-
-      await db.insert(orderStatusLogs).values({
-        orderId,
-        fromStatus: 'expired',
-        toStatus: 'waiting_payment',
-        changedBy: `user:${userId}`,
-        note: 'Pembayaran ulang',
-      });
-    }
-
     revalidatePath('/orders');
-    return { success: true, paymentUrl: invoice.invoiceUrl };
+    return { success: true, paymentUrl };
   } catch (error) {
+    if (error instanceof LegacyCheckoutRejected) return { success: false, error: error.message };
     console.error('Repay order error:', error);
     return { success: false, error: 'Gagal membuat pembayaran ulang' };
   }
@@ -526,31 +380,11 @@ export async function cancelOrderByAdmin(orderId: number) {
     }
 
     if (order.status === 'waiting_payment') {
-      const invoiceRows = await db.select().from(invoices)
-        .where(eq(invoices.orderId, orderId)).limit(1);
-      if (invoiceRows.length > 0 && invoiceRows[0].xenditId) {
-        try { await expireInvoice(invoiceRows[0].xenditId); } catch { /* continue */ }
-        await db.update(invoices).set({ status: 'cancelled', cancelledAt: new Date() })
-          .where(eq(invoices.id, invoiceRows[0].id));
-      }
+      const result = await closeUnpaidLegacyOrder({ orderId, toStatus: 'cancelled', changedBy: `admin:${adminId}` });
+      if (result !== 'closed') return { success: false, error: CLOSE_REFUSED_MESSAGE[result] };
+    } else if (!await cancelPaidLegacyOrder(orderId, `admin:${adminId}`)) {
+      return { success: false, error: CLOSE_REFUSED_MESSAGE.not_waiting };
     }
-
-    await restoreStock(orderId);
-
-    await db.update(orders).set({
-      status: 'cancelled',
-      cancelledAt: new Date(),
-    }).where(eq(orders.id, orderId));
-
-    await db.insert(orderStatusLogs).values({
-      orderId,
-      fromStatus: order.status!,
-      toStatus: 'cancelled',
-      changedBy: `admin:${adminId}`,
-    });
-
-    // Affiliate: kalau order sudah packing (paid), commission pending yang ada di-reject
-    await rejectCommissionsForOrder(orderId, 'order_cancelled_by_admin');
 
     revalidatePath('/orders');
     revalidatePath('/dashboard/orders');
@@ -650,45 +484,12 @@ export async function syncOrderPayment(orderId: number): Promise<{ synced: boole
     }
     if (order.status !== 'waiting_payment') return { synced: false, status: order.status ?? undefined };
 
-    const invRows = await db.select().from(invoices).where(eq(invoices.orderId, orderId)).limit(1);
-    if (invRows.length === 0 || !invRows[0].xenditId) return { synced: false };
-    const invoice = invRows[0];
-
-    const remote = await getInvoice(invoice.xenditId!);
-    const remoteStatus = (remote as any)?.status;
-
-    if (remoteStatus === 'PAID' || remoteStatus === 'SETTLED') {
-      await db.update(invoices).set({
-        status: 'paid',
-        paymentMethod: (remote as any)?.paymentMethod ?? null,
-        paymentChannel: (remote as any)?.paymentChannel ?? null,
-        paidAt: sql`NOW()`,
-      }).where(eq(invoices.id, invoice.id));
-
-      await db.update(orders).set({ status: 'packing', paidAt: sql`NOW()` }).where(eq(orders.id, orderId));
-
-      await db.insert(orderStatusLogs).values({
-        orderId,
-        fromStatus: order.status!,
-        toStatus: 'packing',
-        changedBy: 'sync:xendit',
-      });
-      return { synced: true, status: 'packing' };
+    const settlement = await syncLegacyOrderPayment(orderId);
+    if (settlement?.decision === 'paid') return { synced: true, status: 'packing' };
+    if (settlement?.decision === 'expired') return { synced: true, status: 'expired' };
+    if (settlement?.decision === 'mismatch') {
+      console.error('legacy_settlement', { orderId, outcome: 'mismatch', source: 'sync' });
     }
-
-    if (remoteStatus === 'EXPIRED') {
-      await db.update(invoices).set({ status: 'expired' }).where(eq(invoices.id, invoice.id));
-      await db.update(orders).set({ status: 'expired', expiredAt: sql`NOW()` }).where(eq(orders.id, orderId));
-      await restoreStock(orderId);
-      await db.insert(orderStatusLogs).values({
-        orderId,
-        fromStatus: order.status!,
-        toStatus: 'expired',
-        changedBy: 'sync:xendit',
-      });
-      return { synced: true, status: 'expired' };
-    }
-
     return { synced: false, status: order.status ?? undefined };
   } catch (err) {
     console.error('syncOrderPayment error:', err);
@@ -729,6 +530,8 @@ export async function getOrder(id: number) {
 
 // Get all orders (admin)
 export async function getAllOrders() {
+  if (!(await currentAdminId())) return [];
+
   const rows = await db.select()
     .from(orders)
     .leftJoin(users, eq(orders.userId, users.id))
@@ -749,32 +552,17 @@ export async function getAllOrders() {
   }));
 }
 
-// Update order status (admin legacy)
-export async function updateOrderStatus(orderId: number, status: string) {
-  try {
-    // Legacy unvalidated status writer must never mutate a sandbox order.
-    const [existing] = await db.select({ orderNumber: orders.orderNumber }).from(orders)
-      .where(eq(orders.id, orderId)).limit(1);
-    if (!existing) return { success: false, error: 'Order tidak ditemukan' };
-    if (isSandboxOrder(existing.orderNumber)) {
-      return { success: false, error: SANDBOX_LEGACY_BLOCKED_MESSAGE };
-    }
-    await db.update(orders).set({ status: status as any }).where(eq(orders.id, orderId));
-    revalidatePath('/dashboard/orders');
-    revalidatePath('/orders');
-    return { success: true };
-  } catch (error) {
-    return { success: false, error: 'Gagal update status' };
-  }
-}
-
 // Change order status with validation and audit log
 export async function changeOrderStatus(
   orderId: number,
   newStatus: string,
-  changedBy: string,
   note?: string,
 ) {
+  // Exposed to the browser as a server action: the admin layout does not
+  // protect it, so the role and the audit actor come from the session.
+  const adminId = await currentAdminId();
+  if (!adminId) return { success: false, error: 'Unauthorized' };
+
   try {
     const orderRows = await db.select().from(orders).where(eq(orders.id, orderId)).limit(1);
     if (orderRows.length === 0) {
@@ -794,24 +582,35 @@ export async function changeOrderStatus(
       };
     }
 
-    const updateData: Record<string, any> = { status: newStatus as any };
-    switch (newStatus) {
-      case 'packing':   updateData.paidAt = sql`NOW()`; break;
-      case 'shipping':  updateData.shippingAt = sql`NOW()`; break;
-      case 'delivered': updateData.deliveredAt = sql`NOW()`; break;
-      case 'expired':   updateData.expiredAt = sql`NOW()`; break;
-      case 'cancelled': updateData.cancelledAt = sql`NOW()`; break;
+    const changedBy = `admin:${adminId}`;
+    const auditNote = note || undefined;
+    if (newStatus === 'cancelled') return cancelOrderByAdmin(orderId);
+    if (newStatus === 'waiting_payment') {
+      // Reopening takes stock and needs a new invoice.
+      return { success: false, error: 'Pelanggan perlu memakai tombol Bayar Ulang untuk membuka pesanan ini' };
     }
-
-    await db.update(orders).set(updateData).where(eq(orders.id, orderId));
-
-    await db.insert(orderStatusLogs).values({
-      orderId,
-      fromStatus: currentStatus,
-      toStatus: newStatus,
-      changedBy,
-      note: note || null,
-    });
+    if (newStatus === 'expired') {
+      const result = await closeUnpaidLegacyOrder({ orderId, toStatus: 'expired', changedBy, note: auditNote });
+      if (result !== 'closed') return { success: false, error: CLOSE_REFUSED_MESSAGE[result] };
+    } else if (newStatus === 'packing') {
+      const result = await confirmLegacyPaymentManually({ orderId, changedBy, note: auditNote });
+      if (result !== 'paid') return { success: false, error: CLOSE_REFUSED_MESSAGE[result] };
+    } else {
+      const moved = await db.transaction(async tx => {
+        const [locked] = await tx.select({ status: orders.status }).from(orders)
+          .where(eq(orders.id, orderId)).for('update').limit(1);
+        if (locked?.status !== currentStatus) return false;
+        await tx.update(orders).set(newStatus === 'delivered'
+          ? { status: 'delivered', deliveredAt: sql`NOW()` }
+          : { status: 'shipping', shippingAt: sql`NOW()` }).where(eq(orders.id, orderId));
+        if (newStatus === 'delivered') await holdCommissionsForOrder(orderId, tx);
+        await tx.insert(orderStatusLogs).values({
+          orderId, fromStatus: currentStatus, toStatus: newStatus, changedBy, note: note || null,
+        });
+        return true;
+      });
+      if (!moved) return { success: false, error: CLOSE_REFUSED_MESSAGE.not_waiting };
+    }
 
     revalidatePath('/dashboard/orders');
     revalidatePath('/orders');
@@ -825,13 +624,10 @@ export async function rollbackOrderStatus(
   orderId: number,
   targetStatus: string,
   note: string,
-  adminId: string,
 ) {
   try {
-    const session = await auth();
-    if (!session?.user || (session.user as any).role !== 'admin') {
-      return { success: false, error: 'Unauthorized' };
-    }
+    const adminId = await currentAdminId();
+    if (!adminId) return { success: false, error: 'Unauthorized' };
     if (!note.trim()) {
       return { success: false, error: 'Alasan rollback wajib diisi' };
     }
@@ -874,6 +670,8 @@ export async function rollbackOrderStatus(
 
 // Get dashboard stats (admin)
 export async function getDashboardStats() {
+  if (!(await currentAdminId())) throw new Error('Unauthorized');
+
   const allOrders = await db.select().from(orders);
 
   const now = new Date();

@@ -172,11 +172,13 @@ export async function getActiveBanners() {
 }
 
 export async function getAllBanners() {
+  if ((await auth())?.user?.role !== 'admin') return [];
   const rows = await db.select().from(banners).orderBy(asc(banners.sortOrder));
   return rows.map(withResolvedBannerImage);
 }
 
 export async function getBanner(id: number) {
+  if ((await auth())?.user?.role !== 'admin') return null;
   const rows = await db.select().from(banners).where(eq(banners.id, id)).limit(1);
   return rows[0] ? withResolvedBannerImage(rows[0]) : null;
 }
