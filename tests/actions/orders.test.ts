@@ -92,9 +92,9 @@ import {
   getUserOrders,
   getOrder,
   getAllOrders,
-  updateOrderStatus,
   getDashboardStats,
   changeOrderStatus,
+  rollbackOrderStatus,
   createOrder,
   cancelOrderByCustomer,
   cancelOrderByAdmin,
@@ -102,11 +102,16 @@ import {
   getOrderTracking,
 } from '@/app/actions/orders';
 import { db } from '@/lib/db';
+import { auth } from '@/lib/auth';
 import { resolveLegacyCheckoutShipping } from '@/lib/checkout/legacy-trusted-shipping';
+
+const asAdmin = () => vi.mocked(auth).mockResolvedValue({ user: { id: '1', role: 'admin' } } as never);
+const asCustomer = () => vi.mocked(auth).mockResolvedValue({ user: { id: '2', name: 'John', email: 'john@example.com', role: 'customer' } } as never);
 
 describe('Order Server Actions', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    asCustomer();
     // Reset implementations as well as call history so queued
     // mockReturnValueOnce values cannot leak into the next test.
     mockSelectReturn.mockReset().mockReturnValue([]);
@@ -172,7 +177,26 @@ describe('Order Server Actions', () => {
     });
   });
 
+  // Every export of a 'use server' file is callable over HTTP without passing
+  // through the admin layout, so each one has to check the role itself.
+  describe('admin-only actions without an admin session', () => {
+    it.each([
+      ['anonymous', () => vi.mocked(auth).mockResolvedValue(null as never)],
+      ['customer', asCustomer],
+      ['cashier', () => vi.mocked(auth).mockResolvedValue({ user: { id: '3', role: 'cashier' } } as never)],
+    ])('rejects %s before touching the database', async (_label, login) => {
+      login();
+      expect(await changeOrderStatus(1, 'packing')).toEqual({ success: false, error: 'Unauthorized' });
+      expect(await rollbackOrderStatus(1, 'packing', 'alasan')).toEqual({ success: false, error: 'Unauthorized' });
+      expect(await getAllOrders()).toEqual([]);
+      await expect(getDashboardStats()).rejects.toThrow('Unauthorized');
+      expect(db.select).not.toHaveBeenCalled();
+      expect(db.update).not.toHaveBeenCalled();
+    });
+  });
+
   describe('getAllOrders', () => {
+    beforeEach(asAdmin);
     it('returns all orders for admin', async () => {
       mockSelectReturn
         .mockReturnValueOnce([
@@ -188,28 +212,22 @@ describe('Order Server Actions', () => {
     });
   });
 
-  describe('updateOrderStatus', () => {
-    it('updates an ordinary web order', async () => {
-      mockSelectReturn.mockReturnValueOnce([{ orderNumber: 'ORD-2026-1' }]);
-      const result = await updateOrderStatus(1, 'confirmed');
-      expect(result.success).toBe(true);
-    });
-    it('rejects a sandbox order before any status mutation', async () => {
-      mockSelectReturn.mockReturnValueOnce([{ orderNumber: 'SBX-' + 'a'.repeat(36) }]);
-      const result = await updateOrderStatus(31, 'shipping');
-      expect(result.success).toBe(false);
-      expect(result.error).toContain('sandbox TEST');
-      expect(db.update).not.toHaveBeenCalled();
-    });
-  });
-
   describe('changeOrderStatus', () => {
+    beforeEach(asAdmin);
+
+    it('records the session admin as the audit actor', async () => {
+      mockSelectReturn.mockReturnValueOnce([{ id: 1, status: 'packing', userId: 2 }]);
+      await changeOrderStatus(1, 'shipping', 'catatan');
+      const log = mockDbInsert.mock.results[0].value.values.mock.calls[0][0];
+      expect(log).toMatchObject({ changedBy: 'admin:1', note: 'catatan', toStatus: 'shipping' });
+    });
+
     it('succeeds for valid transition waiting_payment -> packing', async () => {
       // First select returns the order with current status
       mockSelectReturn.mockReturnValueOnce([
         { id: 1, status: 'waiting_payment', userId: 2 },
       ]);
-      const result = await changeOrderStatus(1, 'packing', 'admin:1');
+      const result = await changeOrderStatus(1, 'packing');
       expect(result.success).toBe(true);
     });
 
@@ -217,7 +235,7 @@ describe('Order Server Actions', () => {
       mockSelectReturn.mockReturnValueOnce([
         { id: 1, status: 'waiting_payment', userId: 2 },
       ]);
-      const result = await changeOrderStatus(1, 'delivered', 'admin:1');
+      const result = await changeOrderStatus(1, 'delivered');
       expect(result.success).toBe(false);
       expect(result.error).toContain('tidak valid');
     });
@@ -226,7 +244,7 @@ describe('Order Server Actions', () => {
       mockSelectReturn.mockReturnValueOnce([
         { id: 1, status: 'cancelled', userId: 2 },
       ]);
-      const result = await changeOrderStatus(1, 'waiting_payment', 'admin:1');
+      const result = await changeOrderStatus(1, 'waiting_payment');
       expect(result.success).toBe(false);
     });
 
@@ -234,13 +252,13 @@ describe('Order Server Actions', () => {
       mockSelectReturn.mockReturnValueOnce([
         { id: 1, status: 'delivered', userId: 2 },
       ]);
-      const result = await changeOrderStatus(1, 'cancelled', 'admin:1');
+      const result = await changeOrderStatus(1, 'cancelled');
       expect(result.success).toBe(false);
     });
 
     it('returns error for nonexistent order', async () => {
       mockSelectReturn.mockReturnValueOnce([]);
-      const result = await changeOrderStatus(999, 'packing', 'admin:1');
+      const result = await changeOrderStatus(999, 'packing');
       expect(result.success).toBe(false);
       expect(result.error).toContain('tidak ditemukan');
     });
@@ -249,7 +267,7 @@ describe('Order Server Actions', () => {
       mockSelectReturn.mockReturnValueOnce([
         { id: 1, status: 'expired', userId: 2 },
       ]);
-      const result = await changeOrderStatus(1, 'waiting_payment', 'admin:1');
+      const result = await changeOrderStatus(1, 'waiting_payment');
       expect(result.success).toBe(true);
     });
 
@@ -257,7 +275,7 @@ describe('Order Server Actions', () => {
       mockSelectReturn.mockReturnValueOnce([
         { id: 1, status: 'packing', userId: 2 },
       ]);
-      const result = await changeOrderStatus(1, 'shipping', 'admin:1');
+      const result = await changeOrderStatus(1, 'shipping');
       expect(result.success).toBe(true);
     });
 
@@ -265,7 +283,7 @@ describe('Order Server Actions', () => {
       mockSelectReturn.mockReturnValueOnce([
         { id: 1, status: 'shipping', userId: 2 },
       ]);
-      const result = await changeOrderStatus(1, 'delivered', 'admin:1');
+      const result = await changeOrderStatus(1, 'delivered');
       expect(result.success).toBe(true);
     });
   });
@@ -845,6 +863,8 @@ describe('Order Server Actions', () => {
   });
 
   describe('getDashboardStats', () => {
+    beforeEach(asAdmin);
+
     it('returns stats object with all fields', async () => {
       mockSelectReturn
         .mockReturnValueOnce([]) // orders

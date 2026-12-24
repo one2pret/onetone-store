@@ -18,10 +18,9 @@ const STATUS_LABEL: Record<string, string> = {
 interface Props {
   orderId: number;
   currentStatus: string;
-  adminId: string;
 }
 
-export function RollbackStatusForm({ orderId, currentStatus, adminId }: Props) {
+export function RollbackStatusForm({ orderId, currentStatus }: Props) {
   const router = useRouter();
   const [open, setOpen] = useState(false);
   const [note, setNote] = useState('');
@@ -36,7 +35,7 @@ export function RollbackStatusForm({ orderId, currentStatus, adminId }: Props) {
       return;
     }
     startTransition(async () => {
-      const result = await rollbackOrderStatus(orderId, targetStatus!, note, adminId);
+      const result = await rollbackOrderStatus(orderId, targetStatus!, note);
       if (result.success) {
         toast.success(`Status dikembalikan ke "${STATUS_LABEL[targetStatus!]}"`);
         setOpen(false);

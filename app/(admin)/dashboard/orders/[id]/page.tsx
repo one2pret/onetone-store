@@ -429,12 +429,10 @@ export default async function AdminOrderDetailPage({ params }: Props) {
               <StatusUpdateForm
                 orderId={order.id}
                 currentStatus={order.status || 'waiting_payment'}
-                adminId={session?.user?.id || '0'}
               />
               <RollbackStatusForm
                 orderId={order.id}
                 currentStatus={order.status || 'waiting_payment'}
-                adminId={session?.user?.id || '0'}
               />
             </div>
           </div>
