@@ -24,6 +24,12 @@ import { canReadOrderDetail, canUseLegacyXenditOrderSync } from '@/lib/checkout/
 import { isSandboxOrder, SANDBOX_LEGACY_BLOCKED_MESSAGE } from '@/lib/checkout/sandbox-legacy-guard';
 import { resolveLegacyCheckoutShipping } from '@/lib/checkout/legacy-trusted-shipping';
 
+/** Admin user ID from the session, or null. Every export here is a callable endpoint. */
+async function currentAdminId(): Promise<string | null> {
+  const session = await auth();
+  return session?.user?.id && session.user.role === 'admin' ? session.user.id : null;
+}
+
 // Helper: get orders with items
 async function queryOrdersWithItems(orderRows: any[]) {
   if (orderRows.length === 0) return [];
@@ -729,6 +735,8 @@ export async function getOrder(id: number) {
 
 // Get all orders (admin)
 export async function getAllOrders() {
+  if (!(await currentAdminId())) return [];
+
   const rows = await db.select()
     .from(orders)
     .leftJoin(users, eq(orders.userId, users.id))
@@ -749,32 +757,17 @@ export async function getAllOrders() {
   }));
 }
 
-// Update order status (admin legacy)
-export async function updateOrderStatus(orderId: number, status: string) {
-  try {
-    // Legacy unvalidated status writer must never mutate a sandbox order.
-    const [existing] = await db.select({ orderNumber: orders.orderNumber }).from(orders)
-      .where(eq(orders.id, orderId)).limit(1);
-    if (!existing) return { success: false, error: 'Order tidak ditemukan' };
-    if (isSandboxOrder(existing.orderNumber)) {
-      return { success: false, error: SANDBOX_LEGACY_BLOCKED_MESSAGE };
-    }
-    await db.update(orders).set({ status: status as any }).where(eq(orders.id, orderId));
-    revalidatePath('/dashboard/orders');
-    revalidatePath('/orders');
-    return { success: true };
-  } catch (error) {
-    return { success: false, error: 'Gagal update status' };
-  }
-}
-
 // Change order status with validation and audit log
 export async function changeOrderStatus(
   orderId: number,
   newStatus: string,
-  changedBy: string,
   note?: string,
 ) {
+  // Exposed to the browser as a server action: the admin layout does not
+  // protect it, so the role and the audit actor come from the session.
+  const adminId = await currentAdminId();
+  if (!adminId) return { success: false, error: 'Unauthorized' };
+
   try {
     const orderRows = await db.select().from(orders).where(eq(orders.id, orderId)).limit(1);
     if (orderRows.length === 0) {
@@ -809,7 +802,7 @@ export async function changeOrderStatus(
       orderId,
       fromStatus: currentStatus,
       toStatus: newStatus,
-      changedBy,
+      changedBy: `admin:${adminId}`,
       note: note || null,
     });
 
@@ -825,13 +818,10 @@ export async function rollbackOrderStatus(
   orderId: number,
   targetStatus: string,
   note: string,
-  adminId: string,
 ) {
   try {
-    const session = await auth();
-    if (!session?.user || (session.user as any).role !== 'admin') {
-      return { success: false, error: 'Unauthorized' };
-    }
+    const adminId = await currentAdminId();
+    if (!adminId) return { success: false, error: 'Unauthorized' };
     if (!note.trim()) {
       return { success: false, error: 'Alasan rollback wajib diisi' };
     }
@@ -874,6 +864,8 @@ export async function rollbackOrderStatus(
 
 // Get dashboard stats (admin)
 export async function getDashboardStats() {
+  if (!(await currentAdminId())) throw new Error('Unauthorized');
+
   const allOrders = await db.select().from(orders);
 
   const now = new Date();

@@ -14,10 +14,9 @@ import { toast } from 'sonner';
 interface Props {
   orderId: number;
   currentStatus: string;
-  adminId: string;
 }
 
-export function StatusUpdateForm({ orderId, currentStatus, adminId }: Props) {
+export function StatusUpdateForm({ orderId, currentStatus }: Props) {
   const router = useRouter();
   const [loading, setLoading] = useState(false);
 
@@ -26,7 +25,7 @@ export function StatusUpdateForm({ orderId, currentStatus, adminId }: Props) {
 
   async function handleStatusChange(newStatus: string) {
     setLoading(true);
-    const result = await changeOrderStatus(orderId, newStatus, `admin:${adminId}`);
+    const result = await changeOrderStatus(orderId, newStatus);
     if (!result.success) {
       toast.error(result.error || 'Gagal update status');
     } else {

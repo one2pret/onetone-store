@@ -1,15 +1,13 @@
 // app/api/cron/affiliate-approve/route.ts — jalan tiap jam
 // Komisi holding yang holdUntil sudah lewat -> approved (masuk saldo bisa ditarik).
 import { NextResponse } from 'next/server';
+import { isAuthorizedCronRequest } from '@/lib/cron-auth';
 import { db } from '@/lib/db';
 import { affiliateCommissions } from '@/lib/db/schema';
 import { and, eq, sql } from 'drizzle-orm';
 
 export async function GET(request: Request) {
-  const authHeader = request.headers.get('Authorization');
-  const expectedToken = process.env.CRON_SECRET;
-
-  if (!authHeader || authHeader !== `Bearer ${expectedToken}`) {
+  if (!isAuthorizedCronRequest(request)) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
 

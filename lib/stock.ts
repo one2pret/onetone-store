@@ -3,26 +3,26 @@
 // If variantId is provided, deduct/restore/validate against product_variants.stock.
 // Otherwise, fallback to products.stock (produk tanpa varian).
 
-import { db } from '@/lib/db';
+import { db, type DbExecutor } from '@/lib/db';
 import { products, productVariants, orderItems, inventoryLocations, inventoryBalances, inventoryMovements } from '@/lib/db/schema';
 import { and, eq, isNull, sql } from 'drizzle-orm';
 
-async function applyOnlineInventoryDelta(item: { productId: number; variantId?: number; quantity: number }, direction: -1 | 1, referenceId?: number) {
-  const locations = await db.select({ id: inventoryLocations.id }).from(inventoryLocations)
+async function applyOnlineInventoryDelta(item: { productId: number; variantId?: number; quantity: number }, direction: -1 | 1, referenceId?: number, executor: DbExecutor = db) {
+  const locations = await executor.select({ id: inventoryLocations.id }).from(inventoryLocations)
     .where(and(eq(inventoryLocations.isOnlineDefault, true), eq(inventoryLocations.isActive, true))).limit(1);
   const locationId = locations[0]?.id;
   if (!locationId) throw new Error('Gudang online default tidak ditemukan');
   const condition = item.variantId
     ? and(eq(inventoryBalances.locationId, locationId), eq(inventoryBalances.productId, item.productId), eq(inventoryBalances.variantId, item.variantId))
     : and(eq(inventoryBalances.locationId, locationId), eq(inventoryBalances.productId, item.productId), isNull(inventoryBalances.variantId));
-  const rows = await db.select().from(inventoryBalances).where(condition).limit(1);
+  const rows = await executor.select().from(inventoryBalances).where(condition).limit(1);
   const balance = rows[0];
   if (!balance) throw new Error('Saldo stok Gudang Online belum tersedia');
   const delta = direction * item.quantity;
   const after = balance.quantity + delta;
   if (after < balance.reserved) throw new Error('Stok Gudang Online tidak mencukupi');
-  await db.update(inventoryBalances).set({ quantity: after }).where(eq(inventoryBalances.id, balance.id));
-  await db.insert(inventoryMovements).values({
+  await executor.update(inventoryBalances).set({ quantity: sql`${inventoryBalances.quantity} + ${delta}` }).where(eq(inventoryBalances.id, balance.id));
+  await executor.insert(inventoryMovements).values({
     locationId, productId: item.productId, variantId: item.variantId ?? null,
     quantityDelta: delta, balanceAfter: after, type: direction < 0 ? 'online_sale' : 'return',
     referenceType: 'order', referenceId,
@@ -50,9 +50,12 @@ export async function deductStock(
   }
 }
 
-/** Kembalikan stok saat order dibatalkan. Baca variantId dari order_items. */
-export async function restoreStock(orderId: number) {
-  const items = await db
+/**
+ * Kembalikan stok saat order dibatalkan. Baca variantId dari order_items.
+ * Beri `executor` transaksi supaya stok dan status order berubah bersama.
+ */
+export async function restoreStock(orderId: number, executor: DbExecutor = db) {
+  const items = await executor
     .select()
     .from(orderItems)
     .where(eq(orderItems.orderId, orderId));
@@ -60,15 +63,15 @@ export async function restoreStock(orderId: number) {
   for (const item of items) {
     if (!item.productId) continue;
 
-    await applyOnlineInventoryDelta({ productId: item.productId, variantId: item.variantId ?? undefined, quantity: item.quantity }, 1, orderId);
+    await applyOnlineInventoryDelta({ productId: item.productId, variantId: item.variantId ?? undefined, quantity: item.quantity }, 1, orderId, executor);
 
     if (item.variantId) {
-      await db
+      await executor
         .update(productVariants)
         .set({ stock: sql`${productVariants.stock} + ${item.quantity}` })
         .where(eq(productVariants.id, item.variantId));
     } else {
-      await db
+      await executor
         .update(products)
         .set({ stock: sql`${products.stock} + ${item.quantity}` })
         .where(eq(products.id, item.productId));

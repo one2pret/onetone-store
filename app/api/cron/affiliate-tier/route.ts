@@ -2,6 +2,7 @@
 // Hitung GMV 30 hari per affiliate -> naik/turunkan tier.
 // Threshold sama seperti §2.2 plan: Pro >= Rp5jt, Elite >= Rp15jt (30 hari terakhir).
 import { NextResponse } from 'next/server';
+import { isAuthorizedCronRequest } from '@/lib/cron-auth';
 import { db } from '@/lib/db';
 import { affiliates, orders } from '@/lib/db/schema';
 import { eq, sql } from 'drizzle-orm';
@@ -17,10 +18,7 @@ function resolveTier(gmv: number): 'starter' | 'pro' | 'elite' {
 }
 
 export async function GET(request: Request) {
-  const authHeader = request.headers.get('Authorization');
-  const expectedToken = process.env.CRON_SECRET;
-
-  if (!authHeader || authHeader !== `Bearer ${expectedToken}`) {
+  if (!isAuthorizedCronRequest(request)) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
 

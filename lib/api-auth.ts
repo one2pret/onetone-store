@@ -7,8 +7,15 @@ import { SignJWT, jwtVerify } from 'jose';
 import bcrypt from 'bcryptjs';
 import { isInternalCustomerEmail, normalizeLoginIdentifier } from '@/lib/registration-utils';
 
-const JWT_SECRET = new TextEncoder().encode(process.env.AUTH_SECRET || 'secret');
 const TOKEN_EXPIRY = '30d';
+
+// Resolved per call: builds run without AUTH_SECRET, but signing or verifying a
+// token must never fall back to a guessable key.
+function jwtSecret(): Uint8Array {
+  const secret = process.env.AUTH_SECRET;
+  if (!secret) throw new Error('AUTH_SECRET is not configured');
+  return new TextEncoder().encode(secret);
+}
 
 export interface ApiUser {
   id: number;
@@ -24,13 +31,13 @@ export async function signApiToken(user: ApiUser): Promise<string> {
     .setProtectedHeader({ alg: 'HS256' })
     .setExpirationTime(TOKEN_EXPIRY)
     .setIssuedAt()
-    .sign(JWT_SECRET);
+    .sign(jwtSecret());
 }
 
 // Verify Bearer token from Authorization header
 async function verifyBearerToken(token: string): Promise<ApiUser | null> {
   try {
-    const { payload } = await jwtVerify(token, JWT_SECRET);
+    const { payload } = await jwtVerify(token, jwtSecret());
     const userId = payload.id as number;
 
     const rows = await db.select()

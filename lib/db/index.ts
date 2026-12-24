@@ -62,3 +62,6 @@ export const db = drizzle(poolConnection, {
   schema,
   mode: 'default'
 });
+
+/** Pool client or an open transaction: lets helpers join the caller's transaction. */
+export type DbExecutor = typeof db | Parameters<Parameters<typeof db.transaction>[0]>[0];
