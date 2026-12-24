@@ -1,174 +1,67 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { sampleOrder, sampleShipping } from '../helpers/fixtures';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const mockSelectReturn = vi.fn();
-const mockInsertReturn = vi.fn();
-const mockUpdateReturn = vi.fn();
-
-const mockChain = (returnFn = mockSelectReturn) => {
-  const chain: any = {};
-  chain.from = vi.fn().mockReturnValue(chain);
-  chain.where = vi.fn().mockReturnValue(chain);
-  chain.leftJoin = vi.fn().mockReturnValue(chain);
-  chain.limit = vi.fn().mockReturnValue(chain);
-  chain.set = vi.fn().mockReturnValue(chain);
-  chain.values = vi.fn().mockReturnValue(chain);
-  chain.then = (resolve: any) => resolve(returnFn());
-  chain.catch = () => chain;
-  return chain;
-};
-
+const select = vi.fn();
 vi.mock('@/lib/db', () => ({
-  db: {
-    select: vi.fn(() => mockChain()),
-    insert: vi.fn(() => mockChain(mockInsertReturn)),
-    update: vi.fn(() => mockChain(mockUpdateReturn)),
-  },
+  db: { select: () => ({ from: () => ({ where: () => ({ limit: async () => select() }) }) }) },
 }));
-
-vi.mock('@/lib/stock', () => ({
-  restoreStock: vi.fn(),
-}));
+vi.mock('@/lib/bitship', () => ({ getTracking: vi.fn() }));
+vi.mock('@/lib/shipping-tracking-update', () => ({ applyConfirmedTracking: vi.fn() }));
 
 import { POST } from '@/app/api/webhooks/bitship/route';
-import { db } from '@/lib/db';
-import { restoreStock } from '@/lib/stock';
+import { getTracking } from '@/lib/bitship';
+import { applyConfirmedTracking } from '@/lib/shipping-tracking-update';
 
-function makeRequest(body: any) {
-  return new Request('http://localhost:3000/api/webhooks/bitship', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  });
-}
+const post = (body: string) => POST(new Request('http://localhost/api/webhooks/bitship', { method: 'POST', body }));
+const event = (status: unknown, order_id: unknown = 'TRK1') => post(JSON.stringify({ order_id, status }));
+const remote = (status: string, id = 'TRK1') => ({ id, waybill_id: 'WB1', status, histories: [] });
 
-describe('Bitship Webhook Handler', () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-    mockSelectReturn.mockReturnValue([]);
-    mockInsertReturn.mockReturnValue([{ insertId: 1 }]);
-    mockUpdateReturn.mockReturnValue(undefined);
-  });
+beforeEach(() => {
+  vi.resetAllMocks();
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+  select.mockReturnValue([{ id: 5 }]);
+  vi.mocked(applyConfirmedTracking).mockResolvedValue('recorded');
+});
 
-  it('returns 200 on valid tracking update', async () => {
-    mockSelectReturn.mockReturnValueOnce([sampleShipping]); // shipping by trackingId
-    mockSelectReturn.mockReturnValueOnce([sampleOrder]); // order
-
-    const res = await POST(makeRequest({
-      order_id: 'TRK123456',
-      status: 'picking_up',
-      courier_tracking_id: 'WB123456',
-    }));
-    expect(res.status).toBe(200);
+describe('Biteship webhook', () => {
+  it('applies the status read from the Biteship API, not the one in the body', async () => {
+    vi.mocked(getTracking).mockResolvedValue(remote('picked'));
+    const response = await event('delivered');
+    expect(response.status).toBe(200);
+    expect(getTracking).toHaveBeenCalledWith('TRK1');
+    expect(applyConfirmedTracking).toHaveBeenCalledExactlyOnceWith(5, { status: 'picked', waybillId: 'WB1' });
   });
 
-  it('updates shipping status and inserts history', async () => {
-    mockSelectReturn.mockReturnValueOnce([sampleShipping]);
-    mockSelectReturn.mockReturnValueOnce([sampleOrder]);
+  it.each([['empty body', ''], ['empty object', '{}'], ['array', '[]'], ['null', 'null']])(
+    'acknowledges %s without any lookup', async (_label, body) => {
+      expect((await post(body)).status).toBe(200);
+      expect(select).not.toHaveBeenCalled();
+      expect(getTracking).not.toHaveBeenCalled();
+    });
 
-    await POST(makeRequest({
-      order_id: 'TRK123456',
-      status: 'dropping_off',
-      courier_tracking_id: 'WB123456',
-    }));
-
-    expect(db.update).toHaveBeenCalled();
-    expect(db.insert).toHaveBeenCalled();
+  it('ignores a non-string shipment reference', async () => {
+    expect((await event('delivered', { $ne: null })).status).toBe(200);
+    expect(select).not.toHaveBeenCalled();
   });
 
-  it('transitions to delivered on delivered status', async () => {
-    mockSelectReturn.mockReturnValueOnce([sampleShipping]);
-    mockSelectReturn.mockReturnValueOnce([{ ...sampleOrder, status: 'shipping' }]);
-
-    await POST(makeRequest({
-      order_id: 'TRK123456',
-      status: 'delivered',
-    }));
-
-    // Should update order status to delivered + insert audit log
-    expect(db.update).toHaveBeenCalled();
-    expect(db.insert).toHaveBeenCalled();
+  it('does not call Biteship for an unknown shipment', async () => {
+    select.mockReturnValue([]);
+    expect((await event('delivered')).status).toBe(200);
+    expect(getTracking).not.toHaveBeenCalled();
   });
 
-  it('restores stock on cancelled status', async () => {
-    mockSelectReturn.mockReturnValueOnce([sampleShipping]);
-    mockSelectReturn.mockReturnValueOnce([{ ...sampleOrder, status: 'shipping' }]);
-
-    await POST(makeRequest({
-      order_id: 'TRK123456',
-      status: 'cancelled',
-    }));
-
-    expect(restoreStock).toHaveBeenCalledWith(sampleOrder.id);
+  it.each([
+    ['provider failure', () => vi.mocked(getTracking).mockRejectedValue(new Error('down'))],
+    ['another shipment', () => vi.mocked(getTracking).mockResolvedValue(remote('delivered', 'OTHER'))],
+    ['missing status', () => vi.mocked(getTracking).mockResolvedValue(remote(''))],
+  ])('changes nothing and answers 503 on %s', async (_label, arrange) => {
+    arrange();
+    expect((await event('delivered')).status).toBe(503);
+    expect(applyConfirmedTracking).not.toHaveBeenCalled();
   });
 
-  it('restores stock on returned status', async () => {
-    mockSelectReturn.mockReturnValueOnce([sampleShipping]);
-    mockSelectReturn.mockReturnValueOnce([{ ...sampleOrder, status: 'shipping' }]);
-
-    await POST(makeRequest({
-      order_id: 'TRK123456',
-      status: 'returned',
-    }));
-
-    expect(restoreStock).toHaveBeenCalledWith(sampleOrder.id);
-  });
-
-  it('returns 200 on unknown tracking_id (ignore gracefully)', async () => {
-    mockSelectReturn.mockReturnValueOnce([]); // no shipping found
-
-    const res = await POST(makeRequest({
-      order_id: 'UNKNOWN_ID',
-      status: 'delivered',
-    }));
-    expect(res.status).toBe(200);
-  });
-
-  it('skips when shipping status is same (idempotent)', async () => {
-    mockSelectReturn.mockReturnValueOnce([{ ...sampleShipping, status: 'delivered' }]);
-    mockSelectReturn.mockReturnValueOnce([{ ...sampleOrder, status: 'delivered' }]);
-
-    const res = await POST(makeRequest({
-      order_id: 'TRK123456',
-      status: 'delivered',
-    }));
-
-    expect(res.status).toBe(200);
-    // Should not update order since already delivered
-    expect(db.update).toHaveBeenCalledTimes(1); // only shipping status update
-  });
-
-  it('logs changedBy as webhook:bitship', async () => {
-    mockSelectReturn.mockReturnValueOnce([sampleShipping]);
-    mockSelectReturn.mockReturnValueOnce([{ ...sampleOrder, status: 'shipping' }]);
-
-    await POST(makeRequest({
-      order_id: 'TRK123456',
-      status: 'delivered',
-    }));
-
-    // Check insert was called for orderStatusLogs
-    expect(db.insert).toHaveBeenCalled();
-  });
-
-  it('returns 200 on malformed body', async () => {
-    const res = await POST(new Request('http://localhost:3000/api/webhooks/bitship', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: '{}',
-    }));
-    expect(res.status).toBe(200);
-  });
-
-  it('handles rejected status same as cancelled', async () => {
-    mockSelectReturn.mockReturnValueOnce([sampleShipping]);
-    mockSelectReturn.mockReturnValueOnce([{ ...sampleOrder, status: 'shipping' }]);
-
-    await POST(makeRequest({
-      order_id: 'TRK123456',
-      status: 'rejected',
-    }));
-
-    expect(restoreStock).toHaveBeenCalledWith(sampleOrder.id);
+  it('answers 503 when the update cannot be committed', async () => {
+    vi.mocked(getTracking).mockResolvedValue(remote('delivered'));
+    vi.mocked(applyConfirmedTracking).mockRejectedValue(new Error('deadlock'));
+    expect((await event('delivered')).status).toBe(503);
   });
 });

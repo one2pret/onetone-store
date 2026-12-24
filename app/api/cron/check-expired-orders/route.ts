@@ -1,5 +1,6 @@
 // app/api/cron/check-expired-orders/route.ts — Safety net for missed Xendit webhooks
 import { NextResponse } from 'next/server';
+import { isAuthorizedCronRequest } from '@/lib/cron-auth';
 import { db } from '@/lib/db';
 import { orders, invoices, orderStatusLogs } from '@/lib/db/schema';
 import { eq, and, sql, notLike } from 'drizzle-orm';
@@ -8,11 +9,7 @@ import { restoreStock } from '@/lib/stock';
 import { expireInvoice } from '@/lib/xendit';
 
 export async function GET(request: Request) {
-  // Verify cron secret
-  const authHeader = request.headers.get('Authorization');
-  const expectedToken = process.env.CRON_SECRET;
-
-  if (!authHeader || authHeader !== `Bearer ${expectedToken}`) {
+  if (!isAuthorizedCronRequest(request)) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
 
