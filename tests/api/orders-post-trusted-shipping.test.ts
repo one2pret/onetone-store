@@ -37,7 +37,6 @@ vi.mock('@/lib/api-auth', () => ({
 
 vi.mock('@/lib/stock', () => ({
   validateStock: vi.fn(() => Promise.resolve({ valid: true, errors: [] })),
-  deductStock: vi.fn(),
 }));
 
 vi.mock('@/lib/xendit', () => ({
@@ -61,7 +60,6 @@ vi.mock('@/lib/checkout/legacy-order-commit', async (importOriginal) => ({
 import { POST } from '@/app/api/orders/route';
 import { db } from '@/lib/db';
 import { createInvoice } from '@/lib/xendit';
-import { deductStock } from '@/lib/stock';
 import { resolveLegacyCheckoutShipping } from '@/lib/checkout/legacy-trusted-shipping';
 import { commitLegacyOrderAtomically, issueLegacyOrderInvoice } from '@/lib/checkout/legacy-order-commit';
 
@@ -115,7 +113,6 @@ describe('POST /api/orders — server-trusted shipping', () => {
     expect(res.status).toBe(409);
     expect(await res.json()).toMatchObject({ success: false, code: 'rate_changed' });
     expect(db.insert).not.toHaveBeenCalled();
-    expect(deductStock).not.toHaveBeenCalled();
     expect(createInvoice).not.toHaveBeenCalled();
     expect(commitLegacyOrderAtomically).not.toHaveBeenCalled();
   });

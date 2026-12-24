@@ -44,7 +44,7 @@ export async function GET(request: Request) {
       ),
       db.select().from(invoices).where(
         sql`${invoices.orderId} IN (${sql.join(orderIds.map(id => sql`${id}`), sql`, `)})`
-      ),
+      ).orderBy(desc(invoices.id)),
       db.select().from(shippings).where(
         sql`${shippings.orderId} IN (${sql.join(orderIds.map(id => sql`${id}`), sql`, `)})`
       ),

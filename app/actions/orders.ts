@@ -4,7 +4,7 @@
 import { db } from '@/lib/db';
 import {
   orders, orderItems, cartItems, products, productVariants, users,
-  orderStatusLogs, addresses, shippings, shippingHistories, invoices,
+  orderStatusLogs, addresses, shippings, shippingHistories,
   memberships, memberTiers,
 } from '@/lib/db/schema';
 import { eq, desc, sql } from 'drizzle-orm';
@@ -13,15 +13,18 @@ import { auth } from '@/lib/auth';
 import { revalidatePath } from 'next/cache';
 import { generateOrderNumber } from '@/lib/utils';
 import { validateStatusTransition } from '@/lib/order-status';
-import { deductStock, restoreStock, validateStock } from '@/lib/stock';
-import { createInvoice, expireInvoice, getInvoice } from '@/lib/xendit';
+import { validateStock } from '@/lib/stock';
 import { resolveAffiliateAttribution } from '@/lib/affiliate/attribution';
-import { rejectCommissionsForOrder } from '@/lib/affiliate/commission-lifecycle';
+import { holdCommissionsForOrder } from '@/lib/affiliate/commission-lifecycle';
 import { resolveProductPrice } from '@/lib/product-pricing';
-import { releaseVoucherReservation } from '@/lib/user-vouchers';
 import { validateVoucher } from '@/app/actions/voucher';
 import { canReadOrderDetail, canUseLegacyXenditOrderSync } from '@/lib/checkout/order-detail-policy';
 import { isSandboxOrder, SANDBOX_LEGACY_BLOCKED_MESSAGE } from '@/lib/checkout/sandbox-legacy-guard';
+import {
+  cancelPaidLegacyOrder, closeUnpaidLegacyOrder, confirmLegacyPaymentManually, syncLegacyOrderPayment,
+  type CloseUnpaidResult,
+} from '@/lib/checkout/legacy-order-settlement';
+import { repayLegacyOrder } from '@/lib/checkout/legacy-order-repay';
 import { resolveLegacyCheckoutShipping } from '@/lib/checkout/legacy-trusted-shipping';
 import {
   commitLegacyOrderAtomically, issueLegacyOrderInvoice, LegacyCheckoutRejected,
@@ -33,6 +36,13 @@ async function currentAdminId(): Promise<string | null> {
   const session = await auth();
   return session?.user?.id && session.user.role === 'admin' ? session.user.id : null;
 }
+
+const CLOSE_REFUSED_MESSAGE: Record<CloseUnpaidResult, string> = {
+  closed: 'Pesanan sudah ditutup. Muat ulang halaman.',
+  paid: 'Pembayaran pesanan ini sudah diterima. Muat ulang halaman.',
+  not_waiting: 'Status pesanan sudah berubah. Muat ulang halaman.',
+  provider_unavailable: 'Status pembayaran belum bisa dipastikan ke Xendit. Coba lagi beberapa saat lagi.',
+};
 
 // Helper: get orders with items
 async function queryOrdersWithItems(orderRows: any[]) {
@@ -295,35 +305,10 @@ export async function cancelOrderByCustomer(orderId: number) {
       return { success: false, error: 'Hanya order berstatus waiting_payment yang dapat dibatalkan' };
     }
 
-    const invoiceRows = await db.select().from(invoices)
-      .where(eq(invoices.orderId, orderId)).limit(1);
-
-    if (invoiceRows.length > 0 && invoiceRows[0].xenditId) {
-      try { await expireInvoice(invoiceRows[0].xenditId); } catch { /* continue */ }
-      await db.update(invoices).set({ status: 'cancelled', cancelledAt: new Date() })
-        .where(eq(invoices.id, invoiceRows[0].id));
-    }
-
-    await restoreStock(orderId);
-
-    await db.update(orders).set({
-      status: 'cancelled',
-      cancelledAt: new Date(),
-    }).where(eq(orders.id, orderId));
-
-    await db.insert(orderStatusLogs).values({
-      orderId,
-      fromStatus: 'waiting_payment',
-      toStatus: 'cancelled',
-      changedBy: `user:${userId}`,
-    });
-
-    // Affiliate: no-op (order masih waiting_payment, belum ada commission) — aman dipanggil
-    await rejectCommissionsForOrder(orderId, 'order_cancelled_by_customer');
-    await releaseVoucherReservation(orderId);
-
+    const result = await closeUnpaidLegacyOrder({ orderId, toStatus: 'cancelled', changedBy: `user:${userId}` });
     revalidatePath('/orders');
     revalidatePath('/dashboard/orders');
+    if (result !== 'closed') return { success: false, error: CLOSE_REFUSED_MESSAGE[result] };
     return { success: true };
   } catch (error) {
     console.error('Cancel order error:', error);
@@ -345,89 +330,14 @@ export async function repayOrder(orderId: number): Promise<{
   const userId = Number(session.user.id);
 
   try {
-    const orderRows = await db.select().from(orders)
-      .where(eq(orders.id, orderId)).limit(1);
-
-    if (orderRows.length === 0 || orderRows[0].userId !== userId) {
-      return { success: false, error: 'Order tidak ditemukan' };
-    }
-
-    const order = orderRows[0];
-    if (isSandboxOrder(order.orderNumber)) {
-      return { success: false, error: SANDBOX_LEGACY_BLOCKED_MESSAGE };
-    }
-    const isExpired = order.status === 'expired';
-    const isWaitingNoInvoice = order.status === 'waiting_payment';
-
-    if (!isExpired && !isWaitingNoInvoice) {
-      return { success: false, error: 'Order tidak dapat dibayar' };
-    }
-
-    if (isWaitingNoInvoice) {
-      const existingInvoice = await db.select().from(invoices)
-        .where(eq(invoices.orderId, orderId)).limit(1);
-      if (existingInvoice.length > 0 && existingInvoice[0].invoiceUrl) {
-        return { success: true, paymentUrl: existingInvoice[0].invoiceUrl };
-      }
-    }
-
-    const items = await db.select().from(orderItems)
-      .where(eq(orderItems.orderId, orderId));
-
-    const stockItems = items.map(item => ({
-      productId: item.productId!,
-      variantId: item.variantId ?? undefined,
-      quantity: item.quantity,
-      productName: item.productName,
-    }));
-
-    const userRows = await db.select().from(users)
-      .where(eq(users.id, userId)).limit(1);
-    const userEmail = userRows[0]?.email || '';
-
-    const stockResult = await validateStock(stockItems);
-    if (!stockResult.valid) {
-      return { success: false, error: stockResult.errors.join(', ') };
-    }
-
-    const invoice = await createInvoice({
-      externalId: order.orderNumber!,
-      amount: Number(order.total),
-      payerEmail: userEmail,
-      description: `Pembayaran order ${order.orderNumber}`,
-      orderId,
+    const [user] = await db.select({ email: users.email }).from(users).where(eq(users.id, userId)).limit(1);
+    const { paymentUrl } = await repayLegacyOrder({
+      orderId, userId, payerEmail: user?.email || '', note: 'Pembayaran ulang',
     });
-
-    await db.insert(invoices).values({
-      orderId,
-      xenditId: invoice.id,
-      invoiceUrl: invoice.invoiceUrl,
-      amount: order.total!,
-      status: 'pending',
-      expiredAt: new Date(invoice.expiryDate),
-    });
-
-    if (isExpired) {
-      await db.update(orders).set({
-        status: 'waiting_payment',
-        willExpiredAt: sql`NOW() + INTERVAL 24 HOUR`,
-        expiredAt: null,
-      }).where(eq(orders.id, orderId));
-
-      await deductStock(stockItems.map(i => ({ productId: i.productId, variantId: i.variantId, quantity: i.quantity })), orderId);
-
-      await db.insert(orderStatusLogs).values({
-        orderId,
-        fromStatus: 'expired',
-        toStatus: 'waiting_payment',
-        changedBy: `user:${userId}`,
-        note: 'Pembayaran ulang',
-      });
-    }
-
     revalidatePath('/orders');
-    return { success: true, paymentUrl: invoice.invoiceUrl };
+    return { success: true, paymentUrl };
   } catch (error) {
+    if (error instanceof LegacyCheckoutRejected) return { success: false, error: error.message };
     console.error('Repay order error:', error);
     return { success: false, error: 'Gagal membuat pembayaran ulang' };
   }
@@ -461,31 +371,11 @@ export async function cancelOrderByAdmin(orderId: number) {
     }
 
     if (order.status === 'waiting_payment') {
-      const invoiceRows = await db.select().from(invoices)
-        .where(eq(invoices.orderId, orderId)).limit(1);
-      if (invoiceRows.length > 0 && invoiceRows[0].xenditId) {
-        try { await expireInvoice(invoiceRows[0].xenditId); } catch { /* continue */ }
-        await db.update(invoices).set({ status: 'cancelled', cancelledAt: new Date() })
-          .where(eq(invoices.id, invoiceRows[0].id));
-      }
+      const result = await closeUnpaidLegacyOrder({ orderId, toStatus: 'cancelled', changedBy: `admin:${adminId}` });
+      if (result !== 'closed') return { success: false, error: CLOSE_REFUSED_MESSAGE[result] };
+    } else if (!await cancelPaidLegacyOrder(orderId, `admin:${adminId}`)) {
+      return { success: false, error: CLOSE_REFUSED_MESSAGE.not_waiting };
     }
-
-    await restoreStock(orderId);
-
-    await db.update(orders).set({
-      status: 'cancelled',
-      cancelledAt: new Date(),
-    }).where(eq(orders.id, orderId));
-
-    await db.insert(orderStatusLogs).values({
-      orderId,
-      fromStatus: order.status!,
-      toStatus: 'cancelled',
-      changedBy: `admin:${adminId}`,
-    });
-
-    // Affiliate: kalau order sudah packing (paid), commission pending yang ada di-reject
-    await rejectCommissionsForOrder(orderId, 'order_cancelled_by_admin');
 
     revalidatePath('/orders');
     revalidatePath('/dashboard/orders');
@@ -585,45 +475,12 @@ export async function syncOrderPayment(orderId: number): Promise<{ synced: boole
     }
     if (order.status !== 'waiting_payment') return { synced: false, status: order.status ?? undefined };
 
-    const invRows = await db.select().from(invoices).where(eq(invoices.orderId, orderId)).limit(1);
-    if (invRows.length === 0 || !invRows[0].xenditId) return { synced: false };
-    const invoice = invRows[0];
-
-    const remote = await getInvoice(invoice.xenditId!);
-    const remoteStatus = (remote as any)?.status;
-
-    if (remoteStatus === 'PAID' || remoteStatus === 'SETTLED') {
-      await db.update(invoices).set({
-        status: 'paid',
-        paymentMethod: (remote as any)?.paymentMethod ?? null,
-        paymentChannel: (remote as any)?.paymentChannel ?? null,
-        paidAt: sql`NOW()`,
-      }).where(eq(invoices.id, invoice.id));
-
-      await db.update(orders).set({ status: 'packing', paidAt: sql`NOW()` }).where(eq(orders.id, orderId));
-
-      await db.insert(orderStatusLogs).values({
-        orderId,
-        fromStatus: order.status!,
-        toStatus: 'packing',
-        changedBy: 'sync:xendit',
-      });
-      return { synced: true, status: 'packing' };
+    const settlement = await syncLegacyOrderPayment(orderId);
+    if (settlement?.decision === 'paid') return { synced: true, status: 'packing' };
+    if (settlement?.decision === 'expired') return { synced: true, status: 'expired' };
+    if (settlement?.decision === 'mismatch') {
+      console.error('legacy_settlement', { orderId, outcome: 'mismatch', source: 'sync' });
     }
-
-    if (remoteStatus === 'EXPIRED') {
-      await db.update(invoices).set({ status: 'expired' }).where(eq(invoices.id, invoice.id));
-      await db.update(orders).set({ status: 'expired', expiredAt: sql`NOW()` }).where(eq(orders.id, orderId));
-      await restoreStock(orderId);
-      await db.insert(orderStatusLogs).values({
-        orderId,
-        fromStatus: order.status!,
-        toStatus: 'expired',
-        changedBy: 'sync:xendit',
-      });
-      return { synced: true, status: 'expired' };
-    }
-
     return { synced: false, status: order.status ?? undefined };
   } catch (err) {
     console.error('syncOrderPayment error:', err);
@@ -716,24 +573,35 @@ export async function changeOrderStatus(
       };
     }
 
-    const updateData: Record<string, any> = { status: newStatus as any };
-    switch (newStatus) {
-      case 'packing':   updateData.paidAt = sql`NOW()`; break;
-      case 'shipping':  updateData.shippingAt = sql`NOW()`; break;
-      case 'delivered': updateData.deliveredAt = sql`NOW()`; break;
-      case 'expired':   updateData.expiredAt = sql`NOW()`; break;
-      case 'cancelled': updateData.cancelledAt = sql`NOW()`; break;
+    const changedBy = `admin:${adminId}`;
+    const auditNote = note || undefined;
+    if (newStatus === 'cancelled') return cancelOrderByAdmin(orderId);
+    if (newStatus === 'waiting_payment') {
+      // Reopening takes stock and needs a new invoice.
+      return { success: false, error: 'Pelanggan perlu memakai tombol Bayar Ulang untuk membuka pesanan ini' };
     }
-
-    await db.update(orders).set(updateData).where(eq(orders.id, orderId));
-
-    await db.insert(orderStatusLogs).values({
-      orderId,
-      fromStatus: currentStatus,
-      toStatus: newStatus,
-      changedBy: `admin:${adminId}`,
-      note: note || null,
-    });
+    if (newStatus === 'expired') {
+      const result = await closeUnpaidLegacyOrder({ orderId, toStatus: 'expired', changedBy, note: auditNote });
+      if (result !== 'closed') return { success: false, error: CLOSE_REFUSED_MESSAGE[result] };
+    } else if (newStatus === 'packing') {
+      const result = await confirmLegacyPaymentManually({ orderId, changedBy, note: auditNote });
+      if (result !== 'paid') return { success: false, error: CLOSE_REFUSED_MESSAGE[result] };
+    } else {
+      const moved = await db.transaction(async tx => {
+        const [locked] = await tx.select({ status: orders.status }).from(orders)
+          .where(eq(orders.id, orderId)).for('update').limit(1);
+        if (locked?.status !== currentStatus) return false;
+        await tx.update(orders).set(newStatus === 'delivered'
+          ? { status: 'delivered', deliveredAt: sql`NOW()` }
+          : { status: 'shipping', shippingAt: sql`NOW()` }).where(eq(orders.id, orderId));
+        if (newStatus === 'delivered') await holdCommissionsForOrder(orderId, tx);
+        await tx.insert(orderStatusLogs).values({
+          orderId, fromStatus: currentStatus, toStatus: newStatus, changedBy, note: note || null,
+        });
+        return true;
+      });
+      if (!moved) return { success: false, error: CLOSE_REFUSED_MESSAGE.not_waiting };
+    }
 
     revalidatePath('/dashboard/orders');
     revalidatePath('/orders');

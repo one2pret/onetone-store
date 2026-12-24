@@ -1,14 +1,13 @@
 import { and, eq, gte, isNull, sql } from 'drizzle-orm';
 import { db } from '@/lib/db';
 import {
-  users, cartItems, orders, orderItems, shippings, orderStatusLogs, invoices,
+  users, cartItems, orders, orderItems, shippings, invoices,
   products, productVariants, inventoryLocations, inventoryBalances, inventoryMovements,
   userVouchers, affiliateClicks,
 } from '@/lib/db/schema';
 import { createInvoice, expireInvoice } from '@/lib/xendit';
-import {
-  debitCheckoutMembershipPoints, restoreCheckoutMembershipPoints, type CheckoutTransaction,
-} from './transactional-membership-points';
+import { releaseUnpaidLegacyOrder } from './legacy-order-settlement';
+import { debitCheckoutMembershipPoints, type CheckoutTransaction } from './transactional-membership-points';
 
 /**
  * CHK-ATOM-001: atomic commit for the LEGACY checkout paths
@@ -130,7 +129,7 @@ function assertLines(lines: LegacyCheckoutLine[]) {
   }
 }
 
-async function loadOnlineLocationId(tx: CheckoutTransaction): Promise<number> {
+export async function loadOnlineLocationId(tx: CheckoutTransaction): Promise<number> {
   const [location] = await tx.select({ id: inventoryLocations.id }).from(inventoryLocations)
     .where(and(eq(inventoryLocations.isOnlineDefault, true), eq(inventoryLocations.isActive, true)))
     .limit(1);
@@ -148,8 +147,18 @@ function balanceCondition(locationId: number, productId: number, variantId: numb
   );
 }
 
+/** Same product order for every checkout, so two carts cannot deadlock on stock rows. */
+export function inStockLockOrder<T extends { productId: number; variantId: number | null }>(lines: T[]): T[] {
+  return [...lines].sort((a, b) => a.productId - b.productId || (a.variantId ?? 0) - (b.variantId ?? 0));
+}
+
 /** Conditional stock debit: never goes below reserved/zero; any miss rolls back the whole order. */
-async function debitStock(tx: CheckoutTransaction, locationId: number, line: LegacyCheckoutLine, orderId: number) {
+export async function debitStock(
+  tx: CheckoutTransaction,
+  locationId: number,
+  line: Pick<LegacyCheckoutLine, 'productId' | 'variantId' | 'quantity' | 'productName'>,
+  orderId: number,
+) {
   const [balance] = await tx.select().from(inventoryBalances)
     .where(balanceCondition(locationId, line.productId, line.variantId)).for('update').limit(1);
   if (!balance) {
@@ -298,7 +307,7 @@ export async function commitLegacyOrderAtomically(input: LegacyOrderCommitInput)
       price: String(s.price),
     });
 
-    for (const line of input.lines) {
+    for (const line of inStockLockOrder(input.lines)) {
       await debitStock(tx, locationId, line, orderId);
     }
 
@@ -322,59 +331,11 @@ export async function voidLegacyOrderWithoutInvoice(args: {
       .where(eq(orders.id, args.orderId)).for('update').limit(1);
     if (!order || order.userId !== args.userId || order.status !== 'waiting_payment') return false;
 
-    const [statusUpdate] = await tx.update(orders)
-      .set({ status: 'cancelled', cancelledAt: new Date() })
-      .where(and(eq(orders.id, order.id), eq(orders.status, 'waiting_payment')));
-    if (statusUpdate.affectedRows !== 1) return false;
-
-    await tx.insert(orderStatusLogs).values({
-      orderId: order.id,
-      fromStatus: 'waiting_payment',
-      toStatus: 'cancelled',
-      changedBy: 'system:checkout',
-      note: args.reason,
+    await releaseUnpaidLegacyOrder(tx, order, {
+      toStatus: 'cancelled', changedBy: 'system:checkout', note: args.reason,
     });
 
     const items = await tx.select().from(orderItems).where(eq(orderItems.orderId, order.id));
-    const locationId = await loadOnlineLocationId(tx);
-    for (const item of items) {
-      if (!item.productId) continue;
-      const [balance] = await tx.select().from(inventoryBalances)
-        .where(balanceCondition(locationId, item.productId, item.variantId ?? null)).for('update').limit(1);
-      if (!balance) throw new Error('Inventory balance missing while voiding order');
-      await tx.update(inventoryBalances)
-        .set({ quantity: sql`${inventoryBalances.quantity} + ${item.quantity}` })
-        .where(eq(inventoryBalances.id, balance.id));
-      if (item.variantId) {
-        await tx.update(productVariants)
-          .set({ stock: sql`${productVariants.stock} + ${item.quantity}` })
-          .where(eq(productVariants.id, item.variantId));
-      } else {
-        await tx.update(products)
-          .set({ stock: sql`${products.stock} + ${item.quantity}` })
-          .where(eq(products.id, item.productId));
-      }
-      await tx.insert(inventoryMovements).values({
-        locationId, productId: item.productId, variantId: item.variantId ?? null,
-        quantityDelta: item.quantity, balanceAfter: balance.quantity + item.quantity,
-        type: 'return', referenceType: 'order', referenceId: order.id,
-      });
-    }
-
-    await tx.update(userVouchers).set({
-      status: sql`CASE WHEN ${userVouchers.expiresAt} IS NOT NULL AND ${userVouchers.expiresAt} < NOW() THEN 'expired' ELSE 'available' END`,
-      reservedOrderId: null,
-      reservedAt: null,
-    }).where(and(eq(userVouchers.reservedOrderId, order.id), eq(userVouchers.status, 'reserved')));
-
-    await restoreCheckoutMembershipPoints(tx, {
-      orderId: order.id, userId: order.userId, pointsRedeemed: order.pointsRedeemed ?? 0,
-    });
-
-    await tx.update(affiliateClicks)
-      .set({ convertedOrderId: null, convertedAt: null })
-      .where(eq(affiliateClicks.convertedOrderId, order.id));
-
     // Give the customer their cart back (skip lines they re-added meanwhile).
     const currentCart = await tx.select({ productId: cartItems.productId, variantId: cartItems.variantId })
       .from(cartItems).where(eq(cartItems.userId, args.userId)).for('update');
