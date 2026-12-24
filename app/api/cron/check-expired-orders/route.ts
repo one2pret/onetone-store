@@ -1,76 +1,44 @@
 // app/api/cron/check-expired-orders/route.ts — Safety net for missed Xendit webhooks
 import { NextResponse } from 'next/server';
+import { and, eq, notLike, sql } from 'drizzle-orm';
 import { db } from '@/lib/db';
-import { orders, invoices, orderStatusLogs } from '@/lib/db/schema';
-import { eq, and, sql, notLike } from 'drizzle-orm';
+import { orders } from '@/lib/db/schema';
+import { closeUnpaidLegacyOrder } from '@/lib/checkout/legacy-order-settlement';
 import { isSandboxOrder } from '@/lib/checkout/sandbox-legacy-guard';
-import { restoreStock } from '@/lib/stock';
-import { expireInvoice } from '@/lib/xendit';
+import { isAuthorizedCronRequest } from '@/lib/cron-auth';
 
 export async function GET(request: Request) {
-  // Verify cron secret
-  const authHeader = request.headers.get('Authorization');
-  const expectedToken = process.env.CRON_SECRET;
-
-  if (!authHeader || authHeader !== `Bearer ${expectedToken}`) {
+  if (!isAuthorizedCronRequest(request)) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
 
   try {
-    // Find expired orders
-    const expiredOrders = await db.select().from(orders)
-      .where(
-        and(
-          eq(orders.status, 'waiting_payment'),
-          // Never expire SBX via non-atomic legacy stock restoration.
-          // Xendit Test Invoice EXPIRED callbacks own the sandbox lifecycle.
-          notLike(orders.orderNumber, 'SBX-%'),
-          sql`${orders.willExpiredAt} < NOW()`,
-        ),
-      );
+    const overdue = await db.select({ id: orders.id, orderNumber: orders.orderNumber }).from(orders)
+      .where(and(
+        eq(orders.status, 'waiting_payment'),
+        // Sandbox orders are settled only by their own transactional webhook.
+        notLike(orders.orderNumber, 'SBX-%'),
+        sql`${orders.willExpiredAt} < NOW()`,
+      ));
 
-    let count = 0;
-
-    for (const order of expiredOrders) {
-      // Defense in depth for future query changes/mocked DB rows.
+    // `paid` counts payments whose webhook was missed; `failed` is retried on
+    // the next run because the order is left untouched.
+    const counts = { expired: 0, paid: 0, failed: 0 };
+    for (const order of overdue) {
       if (isSandboxOrder(order.orderNumber)) continue;
-      // Try to expire Xendit invoice
-      const invoiceRows = await db.select().from(invoices)
-        .where(eq(invoices.orderId, order.id))
-        .limit(1);
-
-      if (invoiceRows.length > 0 && invoiceRows[0].xenditId) {
-        try {
-          await expireInvoice(invoiceRows[0].xenditId);
-        } catch {
-          // Continue even if Xendit expire fails
-        }
-
-        await db.update(invoices).set({ status: 'expired' })
-          .where(eq(invoices.id, invoiceRows[0].id));
+      try {
+        const result = await closeUnpaidLegacyOrder({
+          orderId: order.id, toStatus: 'expired', changedBy: 'cron:system',
+        });
+        if (result === 'closed') counts.expired++;
+        else if (result === 'paid') counts.paid++;
+        else if (result === 'provider_unavailable') counts.failed++;
+      } catch (error) {
+        console.error('Cron expired orders: order failed', { orderId: order.id, error });
+        counts.failed++;
       }
-
-      // Transition order to expired
-      await db.update(orders).set({
-        status: 'expired',
-        expiredAt: new Date(),
-      }).where(eq(orders.id, order.id));
-
-      // Restore stock
-      await restoreStock(order.id);
-
-      // Audit log
-      await db.insert(orderStatusLogs).values({
-        orderId: order.id,
-        fromStatus: 'waiting_payment',
-        toStatus: 'expired',
-        changedBy: 'cron:system',
-      });
-
-      count++;
     }
-
-    return NextResponse.json({ success: true, expired: count });
+    return NextResponse.json({ success: true, ...counts });
   } catch (error) {
     console.error('Cron expired orders error:', error);
     return NextResponse.json({ success: false, error: 'Internal error' }, { status: 500 });

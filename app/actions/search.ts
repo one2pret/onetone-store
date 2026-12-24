@@ -4,6 +4,12 @@
 import { db } from '@/lib/db';
 import { products, categories, productBarcodes, productVariants } from '@/lib/db/schema';
 import { like, eq } from 'drizzle-orm';
+import { auth } from '@/lib/auth';
+
+async function isAdmin() {
+  const session = await auth();
+  return session?.user?.role === 'admin';
+}
 
 export type SearchResultItem = {
   type: 'product' | 'category';
@@ -14,6 +20,7 @@ export type SearchResultItem = {
 };
 
 export async function searchAdmin(query: string): Promise<SearchResultItem[]> {
+  if (!(await isAdmin())) return [];
   if (!query || query.trim().length < 2) return [];
 
   const q = `%${query.trim()}%`;
@@ -64,6 +71,7 @@ export async function searchAdmin(query: string): Promise<SearchResultItem[]> {
 }
 
 export async function findAdminBarcode(rawCode: string): Promise<SearchResultItem | null> {
+  if (!(await isAdmin())) return null;
   const code = rawCode.trim();
   if (!code || code.length > 100) return null;
   const rows = await db.select({ id: products.id, name: products.name, code: productBarcodes.code, size: productVariants.size, color: productVariants.color })

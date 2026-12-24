@@ -1,15 +1,13 @@
 // app/api/orders/[id]/cancel/route.ts
 import { NextResponse } from 'next/server';
 import { db } from '@/lib/db';
-import { orders, invoices, orderStatusLogs } from '@/lib/db/schema';
+import { orders } from '@/lib/db/schema';
 import { eq } from 'drizzle-orm';
 import { getApiUser } from '@/lib/api-auth';
-import { restoreStock } from '@/lib/stock';
-import { releaseVoucherReservation } from '@/lib/user-vouchers';
-import { expireInvoice } from '@/lib/xendit';
+import { closeUnpaidLegacyOrder } from '@/lib/checkout/legacy-order-settlement';
 import { confirmSandboxVoucherCancellation } from '@/lib/checkout/confirm-sandbox-voucher-cancellation';
 import { SandboxWebhookRejected } from '@/lib/checkout/process-sandbox-webhook';
-import { isSandboxOrder } from '@/lib/checkout/sandbox-legacy-guard';
+import { isSandboxOrder, SANDBOX_LEGACY_BLOCKED_MESSAGE } from '@/lib/checkout/sandbox-legacy-guard';
 
 // POST /api/orders/[id]/cancel — cancel order by customer
 export async function POST(
@@ -60,38 +58,26 @@ export async function POST(
       );
     }
 
-    // Try to expire Xendit invoice
-    const invoiceRows = await db.select().from(invoices)
-      .where(eq(invoices.orderId, orderId))
-      .limit(1);
-
-    if (invoiceRows.length > 0 && invoiceRows[0].xenditId) {
-      try {
-        await expireInvoice(invoiceRows[0].xenditId);
-      } catch {
-        // Continue
-      }
-      await db.update(invoices)
-        .set({ status: 'cancelled', cancelledAt: new Date() })
-        .where(eq(invoices.id, invoiceRows[0].id));
+    if (isSandboxOrder(order.orderNumber)) {
+      return NextResponse.json(
+        { success: false, error: SANDBOX_LEGACY_BLOCKED_MESSAGE, code: 'manual_reconciliation_required' },
+        { status: 409 },
+      );
     }
 
-    // Restore stock
-    await restoreStock(orderId);
-
-    // Update order
-    await db.update(orders)
-      .set({ status: 'cancelled', cancelledAt: new Date() })
-      .where(eq(orders.id, orderId));
-
-    // Audit log
-      await db.insert(orderStatusLogs).values({
-      orderId,
-      fromStatus: 'waiting_payment',
-      toStatus: 'cancelled',
-      changedBy: `user:${user.id}`,
-      });
-      await releaseVoucherReservation(orderId);
+    const result = await closeUnpaidLegacyOrder({ orderId, toStatus: 'cancelled', changedBy: `user:${user.id}` });
+    if (result === 'provider_unavailable') {
+      return NextResponse.json(
+        { success: false, error: 'Status pembayaran belum bisa dipastikan. Coba lagi.', code: 'PAYMENT_PROVIDER_UNAVAILABLE' },
+        { status: 503 },
+      );
+    }
+    if (result !== 'closed') {
+      return NextResponse.json(
+        { success: false, error: 'Status pesanan sudah berubah', code: result === 'paid' ? 'ORDER_PAID' : 'ORDER_CHANGED' },
+        { status: 409 },
+      );
+    }
 
     return NextResponse.json({ success: true });
   } catch {

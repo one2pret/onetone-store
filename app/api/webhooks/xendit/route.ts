@@ -1,24 +1,31 @@
 // app/api/webhooks/xendit/route.ts — Xendit payment webhook
 import { NextResponse } from 'next/server';
+import { eq } from 'drizzle-orm';
+import { z } from 'zod';
 import { db } from '@/lib/db';
-import {
-  invoices, orders, orderStatusLogs,
-  memberships, memberTiers, pointsLedger, vouchers,
-} from '@/lib/db/schema';
-import { eq, sql } from 'drizzle-orm';
-import { restoreStock } from '@/lib/stock';
-import { calculatePointsEarned } from '@/lib/membership-utils';
-import { createCommissionsForOrder, rejectCommissionsForOrder } from '@/lib/affiliate/commission-lifecycle';
-import { redeemVoucherReservation, releaseVoucherReservation } from '@/lib/user-vouchers';
+import { invoices, orders } from '@/lib/db/schema';
 import { sandboxOrderEnabled } from '@/lib/checkout/sandbox-order-policy';
+import { isSandboxOrder } from '@/lib/checkout/sandbox-legacy-guard';
+import { settleLegacyInvoice } from '@/lib/checkout/legacy-order-settlement';
 import {
   isSandboxInvoiceCallback,
   validCallbackToken,
 } from '@/lib/checkout/sandbox-xendit-webhook';
 import { handleSandboxInvoiceCallback } from '@/lib/checkout/handle-sandbox-invoice-callback';
 
+const callbackSchema = z.object({
+  id: z.string().min(1),
+  external_id: z.string().nullish(),
+  status: z.enum(['PAID', 'SETTLED', 'EXPIRED']),
+  amount: z.number().nullish(),
+  paid_amount: z.number().nullish(),
+  currency: z.string().nullish(),
+  payment_method: z.string().max(100).nullish(),
+  payment_channel: z.string().max(100).nullish(),
+});
+
 function dispatchValidatedSandboxCallback(body: unknown) {
-  // Do not let SBX invoices fall through to legacy non-atomic stock logic.
+  // Do not let SBX invoices fall through to legacy settlement.
   // A temporary failure prompts Xendit to retry when staging is re-enabled.
   if (!sandboxOrderEnabled(
     process.env.CHECKOUT_SANDBOX_ORDER_ENABLED,
@@ -32,219 +39,79 @@ function dispatchValidatedSandboxCallback(body: unknown) {
   return handleSandboxInvoiceCallback(body);
 }
 
+const retryLater = () => NextResponse.json(
+  { success: false, error: 'Temporary webhook failure' }, { status: 503 });
 
 export async function POST(request: Request) {
-  // Verify callback token
-  const callbackToken = request.headers.get('x-callback-token');
-  const expectedToken = process.env.XENDIT_WEBHOOK_TOKEN;
-
-  if (!validCallbackToken(callbackToken, expectedToken)) {
+  if (!validCallbackToken(request.headers.get('x-callback-token'), process.env.XENDIT_WEBHOOK_TOKEN)) {
     return NextResponse.json({ error: 'Invalid token' }, { status: 401 });
   }
 
-  try {
-    const body = await request.json();
+  const body: unknown = await request.json().catch(() => null);
+  // Xendit Test Mode has one Invoice callback URL. Dispatch sandbox invoices
+  // before any legacy lookup so callbacks arriving before the local invoice
+  // row is saved return 503 (retry) instead of being lost as 200.
+  // This is only a routing hint; the sandbox processor validates the stored
+  // Xendit ID, order number and amount under database locks.
+  if (isSandboxInvoiceCallback(body)) return dispatchValidatedSandboxCallback(body);
 
-    // Xendit Test Mode has one Invoice callback URL. Dispatch sandbox
-    // invoices before legacy lookups so callbacks arriving before the local
-    // invoice row is saved return 503 (retry) instead of being lost as 200.
-    // This is only a routing hint; the sandbox processor validates the
-    // stored Xendit ID, order number and amount under database locks.
-    if (isSandboxInvoiceCallback(body)) {
-      return dispatchValidatedSandboxCallback(body);
+  const parsed = callbackSchema.safeParse(body);
+  if (!parsed.success) {
+    const status = (body as { status?: unknown } | null)?.status;
+    if (callbackSchema.shape.status.safeParse(status).success) {
+      console.error('legacy_settlement', { providerStatus: status, outcome: 'invalid_payload' });
+      return NextResponse.json({ success: false, error: 'Payload tidak valid' }, { status: 400 });
     }
-
-    const { id: xenditId, status, payment_method, payment_channel } = body;
-
-    if (!xenditId || !status) {
-      return NextResponse.json({ success: true, message: 'Ignored: missing data' });
-    }
-
-    // Find invoice by xenditId
-    const invRows = await db.select().from(invoices)
-      .where(eq(invoices.xenditId, xenditId))
-      .limit(1);
-
-    if (invRows.length === 0) {
-      return NextResponse.json({ success: true, message: 'Ignored: unknown invoice' });
-    }
-
-    const invoice = invRows[0];
-
-    // Get order
-    const orderRows = await db.select().from(orders)
-      .where(eq(orders.id, invoice.orderId))
-      .limit(1);
-
-    if (orderRows.length === 0) {
-      return NextResponse.json({ success: true, message: 'Ignored: order not found' });
-    }
-
-    const order = orderRows[0];
-
-    // Defense in depth: a callback with a missing/mismatched external_id
-    // must still never route a known SBX invoice through legacy payment code.
-    if (order.orderNumber.startsWith('SBX-')) {
-      return dispatchValidatedSandboxCallback(body);
-    }
-
-    if (status === 'PAID') {
-      // Idempotent: skip if already paid
-      if (invoice.status === 'paid') {
-        return NextResponse.json({ success: true, message: 'Already processed' });
-      }
-
-      // Update invoice
-      await db.update(invoices).set({
-        status: 'paid',
-        paymentMethod: payment_method,
-        paymentChannel: payment_channel,
-        paidAt: sql`NOW()`,
-      }).where(eq(invoices.id, invoice.id));
-
-      // Transition order to packing
-      await db.update(orders).set({
-        status: 'packing',
-        paidAt: sql`NOW()`,
-      }).where(eq(orders.id, order.id));
-
-      // Audit log
-      await db.insert(orderStatusLogs).values({
-        orderId: order.id,
-        fromStatus: order.status!,
-        toStatus: 'packing',
-        changedBy: 'webhook:xendit',
-      });
-
-      await redeemVoucherReservation(order.id);
-
-      // Affiliate: order paid -> buat commission rows (status pending), no-op kalau tidak ada attribution
-      await createCommissionsForOrder(order.id);
-
-      // Membership: earn points + tier upgrade + voucher usedCount
-      if (order.userId) {
-        try {
-          await db.transaction(async (tx) => {
-            const memberRow = await tx
-              .select()
-              .from(memberships)
-              .innerJoin(memberTiers, eq(memberships.tierId, memberTiers.id))
-              .where(eq(memberships.userId, order.userId!))
-              .limit(1)
-              .then((r) => r[0] ?? null);
-
-            if (memberRow) {
-              const subtotal = Number(order.subtotal);
-              const multiplier = memberRow.member_tiers.pointMultiplier ?? 1;
-              const delta = calculatePointsEarned(subtotal, multiplier);
-              const newPoints = (memberRow.memberships.points ?? 0) + delta;
-              const newTotalSpend = (memberRow.memberships.totalSpend ?? 0) + subtotal;
-
-              // Check tier upgrade
-              const allTiers = await tx
-                .select()
-                .from(memberTiers)
-                .orderBy(memberTiers.sortOrder);
-
-              let newTierId = memberRow.memberships.tierId;
-              const curIdx = allTiers.findIndex((t) => t.id === memberRow.memberships.tierId);
-              for (let i = curIdx + 1; i < allTiers.length; i++) {
-                if (newTotalSpend >= (allTiers[i].minSpend ?? 0)) newTierId = allTiers[i].id;
-                else break;
-              }
-
-              // Update membership
-              await tx
-                .update(memberships)
-                .set({ points: newPoints, totalSpend: newTotalSpend, tierId: newTierId })
-                .where(eq(memberships.id, memberRow.memberships.id));
-
-              // Write to points_ledger (audit trail)
-              await tx.insert(pointsLedger).values({
-                membershipId: memberRow.memberships.id,
-                orderId: order.id,
-                delta,
-                reason: 'order_earn',
-              });
-            }
-
-            // Increment voucher usedCount
-            if (order.voucherId) {
-              await tx
-                .update(vouchers)
-                .set({ usedCount: sql`${vouchers.usedCount} + 1` })
-                .where(eq(vouchers.id, order.voucherId));
-            }
-          });
-        } catch (memberErr) {
-          console.error('Membership update error:', memberErr);
-        }
-      }
-    }
-
-    if (status === 'EXPIRED') {
-      // Idempotent: skip if already expired
-      if (invoice.status === 'expired') {
-        return NextResponse.json({ success: true, message: 'Already processed' });
-      }
-
-      // Update invoice
-      await db.update(invoices).set({
-        status: 'expired',
-      }).where(eq(invoices.id, invoice.id));
-
-      // Transition order to expired
-      await db.update(orders).set({
-        status: 'expired',
-        expiredAt: sql`NOW()`,
-      }).where(eq(orders.id, order.id));
-
-      // Restore stock
-      await restoreStock(order.id);
-
-      // Audit log
-      await db.insert(orderStatusLogs).values({
-        orderId: order.id,
-        fromStatus: order.status!,
-        toStatus: 'expired',
-        changedBy: 'webhook:xendit',
-      });
-
-      // Affiliate: no-op kalau belum ada commission (order belum sempat paid), aman dipanggil
-      await rejectCommissionsForOrder(order.id, 'order_expired');
-      await releaseVoucherReservation(order.id);
-
-      // Restore redeemed points if any
-      if ((order.pointsRedeemed ?? 0) > 0 && order.userId) {
-        try {
-          await db.transaction(async (tx) => {
-            const memberRow = await tx
-              .select()
-              .from(memberships)
-              .where(eq(memberships.userId, order.userId!))
-              .limit(1)
-              .then((r) => r[0] ?? null);
-            if (memberRow) {
-              await tx.update(memberships)
-                .set({ points: (memberRow.points ?? 0) + order.pointsRedeemed! })
-                .where(eq(memberships.id, memberRow.id));
-              await tx.insert(pointsLedger).values({
-                membershipId: memberRow.id,
-                orderId: order.id,
-                delta: order.pointsRedeemed!,
-                reason: 'order_expire_restore',
-              });
-            }
-          });
-        } catch (err) {
-          console.error('Points restore error:', err);
-        }
-      }
-    }
-
-    return NextResponse.json({ success: true });
-  } catch {
-    console.error('xendit_invoice_callback', { outcome: 'retry' });
-    return NextResponse.json({ success: true, message: 'Error handled' });
+    return NextResponse.json({ success: true, message: 'Ignored: unsupported callback' });
   }
+  const callback = parsed.data;
+
+  try {
+    // Defense in depth: a callback with a missing/mismatched external_id
+    // must still never route a known SBX invoice through legacy settlement.
+    const [known] = await db.select({ orderNumber: orders.orderNumber }).from(invoices)
+      .innerJoin(orders, eq(invoices.orderId, orders.id))
+      .where(eq(invoices.xenditId, callback.id)).limit(1);
+    if (known && isSandboxOrder(known.orderNumber)) return dispatchValidatedSandboxCallback(body);
+    if (!known) return await unknownInvoice(callback.external_id);
+
+    const { decision, orderId } = await settleLegacyInvoice({
+      xenditId: callback.id,
+      status: callback.status === 'EXPIRED' ? 'EXPIRED' : 'PAID',
+      amount: callback.amount ?? null,
+      paidAmount: callback.paid_amount,
+      currency: callback.currency,
+      externalId: callback.external_id,
+      paymentMethod: callback.payment_method,
+      paymentChannel: callback.payment_channel,
+    }, 'webhook:xendit');
+
+    const outcome = { orderId, providerStatus: callback.status, outcome: decision };
+    if (decision === 'mismatch') {
+      console.error('legacy_settlement', outcome);
+      return NextResponse.json(
+        { success: false, error: 'Identitas atau nominal invoice tidak cocok' }, { status: 409 });
+    }
+    if (decision === 'conflict') {
+      // Acknowledged: a retry cannot fix it. The order log keeps the evidence.
+      console.error('legacy_settlement', outcome);
+      return NextResponse.json({ success: true, code: 'manual_reconciliation_required' });
+    }
+    console.info('legacy_settlement', outcome);
+    return NextResponse.json({ success: true, result: decision });
+  } catch (error) {
+    // Everything rolled back: a non-2xx answer makes Xendit deliver it again.
+    console.error('legacy_settlement', { providerStatus: callback.status, outcome: 'retry', error });
+    return retryLater();
+  }
+}
+
+/** An invoice of one of our orders that we never stored must stay visible as failed. */
+async function unknownInvoice(externalId: string | null | undefined) {
+  const [order] = externalId
+    ? await db.select({ id: orders.id }).from(orders).where(eq(orders.orderNumber, externalId)).limit(1)
+    : [];
+  if (!order) return NextResponse.json({ success: true, message: 'Ignored: unknown invoice' });
+  console.error('legacy_settlement', { orderId: order.id, outcome: 'invoice_not_recorded' });
+  return retryLater();
 }

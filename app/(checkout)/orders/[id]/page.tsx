@@ -66,6 +66,7 @@ export default async function OrderDetailPage({ params }: Props) {
   // Get invoice info
   const invoiceRows = await db.select().from(invoices)
     .where(eq(invoices.orderId, order.id))
+    .orderBy(desc(invoices.id))
     .limit(1);
   const invoice = invoiceRows[0] ?? null;
 
