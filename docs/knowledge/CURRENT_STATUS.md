@@ -1,6 +1,6 @@
 # CURRENT STATUS — OneTone Commerce Production Readiness
 
-**Diperbarui:** 2026-12-24 (checkpoint [`REL-003`](checkpoints/2026-12-24-transaction-integrity.md): empat draft PR integritas transaksi, `main=ed3a031`, `production=372c671`); sebelumnya 2026-12-19 (audit master Store + Mobile, checkpoint [`REL-002`](checkpoints/2026-12-19-master-audit.md)); sebelumnya 2026-12-09 (audit host production pertama via GitHub Actions). **Source GitHub diverifikasi 2026-12-19:** `main=acba7aeefc18288295c46c04a136df84b35bc915`, `production=372c671f26c8c350fc7a6b742fce8869df9a33b9`. Status runtime bukan dibaca langsung oleh agent.
+**Diperbarui:** 2026-12-24 (checkpoint [`REL-003`](checkpoints/2026-12-24-transaction-integrity.md): lima draft PR integritas transaksi, `main=ed3a031`, `production=372c671`); sebelumnya 2026-12-19 (audit master Store + Mobile, checkpoint [`REL-002`](checkpoints/2026-12-19-master-audit.md)); sebelumnya 2026-12-09 (audit host production pertama via GitHub Actions). **Source GitHub diverifikasi 2026-12-19:** `main=acba7aeefc18288295c46c04a136df84b35bc915`, `production=372c671f26c8c350fc7a6b742fce8869df9a33b9`. Status runtime bukan dibaca langsung oleh agent.
 
 **Register kerja P0–P4:** [ROADMAP.md](ROADMAP.md). **Inventaris repo, branch, workflow, API:** [MASTER_INVENTORY.md](MASTER_INVENTORY.md).
 

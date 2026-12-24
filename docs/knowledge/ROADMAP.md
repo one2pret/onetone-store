@@ -27,9 +27,9 @@
 | `SEC-AUTHZ-001` | P0 | store | Pemeriksaan peran pada Server Action admin dan aktor audit log diperketat; cron dan token API menolak bila secret tidak terpasang. | TESTED — draft [PR #110](https://github.com/one2pret/onetone-store/pull/110) | GREEN untuk PR; merge YELLOW; deploy RED | — | Owner review dan merge. |
 | `SEC-WH-002` | P0 | store | Webhook kurir hanya menjadi pemicu; status dibaca ulang dari Biteship dan diterapkan dalam satu transaksi. | TESTED — draft [PR #110](https://github.com/one2pret/onetone-store/pull/110) | GREEN untuk PR; merge YELLOW; deploy RED | — | UAT dengan Biteship sandbox setelah merge. |
 | `API-MOB-001` | P1 | store | Kontrak API mobile: varian, urutan katalog tetap, aturan keranjang bersama, hapus akun lengkap. | TESTED — draft [PR #112](https://github.com/one2pret/onetone-store/pull/112) | GREEN untuk PR; merge YELLOW; deploy RED | — | Owner review dan merge; mobile memakai field baru. |
-| `VCH-QUOTA-001` | P1 | store | Voucher bersama: batas per pengguna belum ditegakkan dan kuota baru dihitung saat lunas. | PROPOSED | GREEN untuk PR | `CHK-ATOM-001`, `PAY-WH-001` | Hitung pemakaian di dalam transaksi checkout dengan baris voucher terkunci. |
-| `PTS-CAP-001` | P1 | store | Penukaran poin melebihi nilai belanja tetap memotong semua poin; nilai pecahan dan total 0 belum ditangani. | PROPOSED | GREEN untuk PR | `CHK-ATOM-001` | Potong hanya poin yang terpakai, validasi bilangan bulat, tetapkan total minimum. |
-| `AFF-PAY-001` | P1 | store | Permintaan payout afiliasi belum menghitung saldo di dalam transaksi yang sama. | PROPOSED | GREEN untuk PR | — | Kunci baris afiliasi sebelum menghitung saldo; uji konkurensi. |
+| `VCH-QUOTA-001` | P1 | store | Voucher bersama: batas per pengguna belum ditegakkan dan kuota baru dihitung saat lunas. | TESTED — draft [PR #114](https://github.com/one2pret/onetone-store/pull/114) | GREEN untuk PR; merge YELLOW; deploy RED | PR #111 | Owner memeriksa nilai "Maksimal per user" voucher aktif, lalu review dan merge. |
+| `PTS-CAP-001` | P1 | store | Penukaran poin melebihi nilai belanja tetap memotong semua poin; nilai pecahan dan total 0 belum ditangani. | TESTED — draft [PR #114](https://github.com/one2pret/onetone-store/pull/114) | GREEN untuk PR; merge YELLOW; deploy RED | PR #111 | Owner review dan merge. |
+| `AFF-PAY-001` | P1 | store | Permintaan payout afiliasi belum menghitung saldo di dalam transaksi yang sama. | TESTED — draft [PR #114](https://github.com/one2pret/onetone-store/pull/114) | GREEN untuk PR; merge YELLOW; deploy RED | PR #111 | Owner review dan merge. |
 | `BIZ-REFUND-001` | P1 | store | Kebijakan pembatalan pesanan yang sudah dibayar: refund, poin, voucher. Saat ini manual. | PROPOSED | owner | Keputusan bisnis | Owner menetapkan aturan; agent mengimplementasikan. |
 | `LEGAL-001` | P2 | store | Halaman kebijakan privasi dan penghapusan akun untuk syarat Google Play. | BLOCKED | owner | Identitas usaha dan kontak resmi | Owner memberi data; agent menyusun draf halaman. |
 | `GOV-BP-001` | P1 | store | `main` dan `production` tidak terproteksi menurut API branch. | PROPOSED | YELLOW (setting repo oleh owner) | — | Owner mengaktifkan ruleset: wajib PR + CI hijau, blok force-push/delete. |
@@ -50,7 +50,7 @@
 
 ## Urutan eksekusi yang diusulkan
 
-1. **Sekarang (owner):** review dan merge berurutan PR #109, #110, #111, lalu #112 (berdiri sendiri). Berikutnya (GREEN, agent): `VCH-QUOTA-001`, `PTS-CAP-001`, `AFF-PAY-001`, `OPS-HC-001`, `CI-LOCK-001`.
+1. **Sekarang (owner):** review dan merge berurutan PR #109, #110, #111, #114; #112 berdiri sendiri. Berikutnya (GREEN, agent): `OPS-HC-001`, `CI-LOCK-001`.
 2. **Paralel (owner/operator):** `OPS-PROD-001`, `SEC-AUTH-001`, `GOV-BP-001`, lalu `OPS-BKP-001` → `OPS-DBP-001`.
 3. **Setelah P0 kode merged:** UAT staging (Xendit TEST, Biteship sandbox) untuk jalur web yang sudah diperkuat, lalu `VCH-RC-001`.
 4. **Rilis terkendali:** `REL-PROMO-001` dengan digest, backup hash, rehearsal hash dan approval owner. Satu transaksi LIVE terkontrol.

@@ -10,7 +10,7 @@
 4. [Register kerja dan roadmap P0–P4](ROADMAP.md) — item, status, otoritas, dependensi, next action.
 5. [Master inventory](MASTER_INVENTORY.md) — repo, branch, PR, workflow, jalur checkout, kontrak API mobile, gap knowledge.
 6. [Checkpoint audit master 2026-12-19](checkpoints/2026-12-19-master-audit.md) — temuan terbaru dan handoff.
-7. [Checkpoint integritas transaksi 2026-12-24](checkpoints/2026-12-24-transaction-integrity.md) — empat draft PR, urutan merge, handoff.
+7. [Checkpoint integritas transaksi 2026-12-24](checkpoints/2026-12-24-transaction-integrity.md) — lima draft PR, urutan merge, handoff.
 8. [Aturan agent](../../AGENTS.md) — protokol melanjutkan development dan memperbarui knowledge.
 9. [Panduan GitHub audit](../runbooks/production-audit-github-actions-v01.md), [panduan host auditor](../runbooks/production-readiness-auditor-v01.md), dan [gate release terkontrol](../checkout/atomic-voucher-controlled-release.md).
 
