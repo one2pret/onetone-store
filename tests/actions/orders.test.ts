@@ -557,6 +557,35 @@ describe('Order Server Actions', () => {
     });
   });
 
+  describe('createOrder points', () => {
+    const cart = { quantity: 1, productId: 1, variantId: null };
+    function checkout(pointsToRedeem: string, points = 5000) {
+      mockSelectReturn
+        .mockReturnValueOnce([{ id: 1, userId: 2 }])
+        .mockReturnValueOnce([{ cart_items: cart, products: { name: 'A', price: '100000' }, product_variants: null }])
+        .mockReturnValueOnce([{ memberships: { id: 9, points }, member_tiers: { freeShippingThreshold: null } }]);
+      const form = new FormData();
+      form.set('addressId', '1');
+      form.set('pointsToRedeem', pointsToRedeem);
+      return createOrder(null, form);
+    }
+
+    it('debits exactly the points that lower the total', async () => {
+      expect((await checkout('150')).success).toBe(true);
+      expect(vi.mocked(commitLegacyOrderAtomically).mock.calls[0][0]).toMatchObject({
+        order: { total: 100000, pointsRedeemed: 150 }, pointsDebit: { membershipId: 9, points: 150 },
+      });
+    });
+
+    it.each([
+      ['more than the order is worth', '1200'], ['the whole order', '1150'],
+      ['a fraction', '1.5'], ['a negative number', '-1'], ['text', 'abc'], ['more than owned', '5001'],
+    ])('rejects %s', async (_name, value) => {
+      expect((await checkout(value)).success).toBe(false);
+      expect(commitLegacyOrderAtomically).not.toHaveBeenCalled();
+    });
+  });
+
   describe('repayOrder', () => {
     it('requires auth', async () => {
       const { auth } = await import('@/lib/auth');

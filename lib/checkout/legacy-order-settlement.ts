@@ -112,13 +112,13 @@ async function applyPaidEffects(tx: CheckoutTransaction, order: Order, audit: { 
   await tx.insert(orderStatusLogs).values({
     orderId: order.id, fromStatus: order.status!, toStatus: 'packing', ...audit,
   });
-  await redeemVoucherReservation(order.id, tx);
-  await createCommissionsForOrder(order.id, tx);
-  await earnMembershipRewards(tx, order);
   if (order.voucherId) {
     await tx.update(vouchers).set({ usedCount: sql`COALESCE(${vouchers.usedCount}, 0) + 1` })
       .where(eq(vouchers.id, order.voucherId));
   }
+  await redeemVoucherReservation(order.id, tx);
+  await createCommissionsForOrder(order.id, tx);
+  await earnMembershipRewards(tx, order);
 }
 
 async function earnMembershipRewards(tx: CheckoutTransaction, order: Order) {

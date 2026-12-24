@@ -3,8 +3,9 @@ import { db } from '@/lib/db';
 import {
   users, cartItems, orders, orderItems, shippings, invoices,
   products, productVariants, inventoryLocations, inventoryBalances, inventoryMovements,
-  userVouchers, affiliateClicks,
+  userVouchers, vouchers, affiliateClicks,
 } from '@/lib/db/schema';
+import { voucherLimitError } from '@/lib/voucher-usage';
 import { createInvoice, expireInvoice } from '@/lib/xendit';
 import { releaseUnpaidLegacyOrder } from './legacy-order-settlement';
 import { debitCheckoutMembershipPoints, type CheckoutTransaction } from './transactional-membership-points';
@@ -200,6 +201,16 @@ export async function debitStock(
   });
 }
 
+/**
+ * Hold the voucher row until commit so parallel orders are counted one by one.
+ * Must run before the first non-locking read of the transaction.
+ */
+export async function assertVoucherWithinLimits(tx: CheckoutTransaction, voucherId: number, userId: number) {
+  const [voucher] = await tx.select().from(vouchers).where(eq(vouchers.id, voucherId)).for('update').limit(1);
+  const error = voucher ? await voucherLimitError(tx, voucher, userId) : 'Kode voucher tidak ditemukan';
+  if (error) throw new LegacyCheckoutRejected(409, error, 'VOUCHER_LIMIT_REACHED');
+}
+
 /** Writes the whole legacy order in one transaction. Throws (and writes nothing) on any failure. */
 export async function commitLegacyOrderAtomically(input: LegacyOrderCommitInput): Promise<{ orderId: number }> {
   assertLines(input.lines);
@@ -222,9 +233,11 @@ export async function commitLegacyOrderAtomically(input: LegacyOrderCommitInput)
       throw new LegacyCheckoutRejected(409, 'Isi keranjang berubah. Muat ulang checkout.', 'CART_CHANGED');
     }
 
+    const o = input.order;
+    if (o.voucherId) await assertVoucherWithinLimits(tx, o.voucherId, input.userId);
+
     const locationId = await loadOnlineLocationId(tx);
 
-    const o = input.order;
     const [inserted] = await tx.insert(orders).values({
       userId: input.userId,
       storeId: o.storeId ?? null,

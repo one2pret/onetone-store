@@ -5,7 +5,9 @@ import {
 } from '@/lib/db/schema';
 import { validateStock } from '@/lib/stock';
 import { createInvoice, expireInvoice } from '@/lib/xendit';
-import { debitStock, inStockLockOrder, LegacyCheckoutRejected, loadOnlineLocationId } from './legacy-order-commit';
+import {
+  assertVoucherWithinLimits, debitStock, inStockLockOrder, LegacyCheckoutRejected, loadOnlineLocationId,
+} from './legacy-order-commit';
 import { heldLegacyPoints, releaseUnpaidLegacyOrder } from './legacy-order-settlement';
 import { isSandboxOrder, SANDBOX_LEGACY_BLOCKED_MESSAGE } from './sandbox-legacy-guard';
 import type { CheckoutTransaction } from './transactional-membership-points';
@@ -84,6 +86,7 @@ async function reopenExpiredOrder(args: { orderId: number; userId: number; note:
     if (!order || order.status !== 'expired') {
       throw new LegacyCheckoutRejected(409, 'Status order berubah. Muat ulang halaman.', 'ORDER_CHANGED');
     }
+    if (order.voucherId) await assertVoucherWithinLimits(tx, order.voucherId, args.userId);
     const [paid] = await tx.select({ id: invoices.id }).from(invoices)
       .where(and(eq(invoices.orderId, order.id), eq(invoices.status, 'paid'))).limit(1);
     if (paid) {

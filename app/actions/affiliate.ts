@@ -216,49 +216,51 @@ export async function requestPayout(prevState: any, formData: FormData) {
     return { success: false, error: 'Lengkapi data rekening di halaman Pengaturan dulu' };
   }
 
-  const pendingPayout = await db.select({ id: affiliatePayouts.id }).from(affiliatePayouts)
-    .where(and(
-      eq(affiliatePayouts.affiliateId, affiliate.id),
-      inArray(affiliatePayouts.status, ['requested', 'approved', 'processing']),
-    )).limit(1);
-  if (pendingPayout.length > 0) {
-    return { success: false, error: 'Masih ada permintaan withdraw yang belum selesai' };
-  }
-
   const settings = await getAffiliateSettings();
   const minPayout = Number(settings?.minPayoutAmount ?? 50000);
   const adminFee = Number(settings?.payoutAdminFee ?? 0);
 
-  const balance = await getMyBalance();
-  if (balance.saldoTersedia < minPayout) {
-    return { success: false, error: `Saldo minimum withdraw Rp${minPayout.toLocaleString('id-ID')}` };
-  }
+  const error = await db.transaction(async (tx) => {
+    // One request at a time per affiliate; bank data comes from the locked row.
+    const [locked] = await tx.select().from(affiliates).where(eq(affiliates.id, affiliate.id)).for('update').limit(1);
+    if (!locked || locked.status !== 'active') return 'Akun affiliate belum aktif';
 
-  const amount = balance.saldoTersedia;
-  const netAmount = amount - adminFee;
-  const payoutNumber = `PO-${generateOrderNumber()}`;
+    const [pending] = await tx.select({ id: affiliatePayouts.id }).from(affiliatePayouts)
+      .where(and(
+        eq(affiliatePayouts.affiliateId, locked.id),
+        inArray(affiliatePayouts.status, ['requested', 'approved', 'processing']),
+      )).for('update').limit(1);
+    if (pending) return 'Masih ada permintaan withdraw yang belum selesai';
 
-  await db.transaction(async (tx) => {
+    // Pay exactly the commissions that were summed.
+    const commissions = await tx.select({ id: affiliateCommissions.id, amount: affiliateCommissions.amount })
+      .from(affiliateCommissions)
+      .where(and(eq(affiliateCommissions.affiliateId, locked.id), eq(affiliateCommissions.status, 'approved')))
+      .for('update');
+    const amount = commissions.reduce((cents, row) => cents + Math.round(Number(row.amount) * 100), 0) / 100;
+    if (commissions.length === 0 || amount < minPayout) {
+      return `Saldo minimum withdraw Rp${minPayout.toLocaleString('id-ID')}`;
+    }
+    const netAmount = amount - adminFee;
+    if (netAmount <= 0) return 'Saldo belum cukup untuk menutup biaya admin';
+
     const [result] = await tx.insert(affiliatePayouts).values({
-      affiliateId: affiliate.id,
-      payoutNumber,
+      affiliateId: locked.id,
+      payoutNumber: `PO-${generateOrderNumber()}`,
       amount: String(amount),
       adminFee: String(adminFee),
       netAmount: String(netAmount),
-      bankCode: affiliate.bankCode!,
-      bankAccountNumber: affiliate.bankAccountNumber!,
-      bankAccountName: affiliate.bankAccountName!,
+      bankCode: locked.bankCode!,
+      bankAccountNumber: locked.bankAccountNumber!,
+      bankAccountName: locked.bankAccountName!,
       status: 'requested',
     });
-    const payoutId = Number(result.insertId);
-
     await tx.update(affiliateCommissions)
-      .set({ status: 'paid', payoutId })
-      .where(and(
-        eq(affiliateCommissions.affiliateId, affiliate.id),
-        eq(affiliateCommissions.status, 'approved'),
-      ));
+      .set({ status: 'paid', payoutId: Number(result.insertId) })
+      .where(inArray(affiliateCommissions.id, commissions.map(row => row.id)));
+    return null;
   });
+  if (error) return { success: false, error };
 
   revalidatePath('/affiliate/dashboard/payouts');
   return { success: true };
@@ -459,9 +461,10 @@ export async function approvePayoutRequest(id: number) {
   await requireAdmin();
   const session = await auth();
 
-  await db.update(affiliatePayouts)
+  const [approved] = await db.update(affiliatePayouts)
     .set({ status: 'approved', approvedBy: Number(session!.user!.id), approvedAt: sql`NOW()` })
-    .where(eq(affiliatePayouts.id, id));
+    .where(and(eq(affiliatePayouts.id, id), eq(affiliatePayouts.status, 'requested')));
+  if (approved.affectedRows !== 1) return { success: false, error: 'Status payout sudah berubah' };
 
   revalidatePath('/dashboard/affiliate/payouts');
   return { success: true };
@@ -470,9 +473,10 @@ export async function approvePayoutRequest(id: number) {
 export async function markPayoutCompleted(id: number) {
   await requireAdmin();
 
-  await db.update(affiliatePayouts)
+  const [completed] = await db.update(affiliatePayouts)
     .set({ status: 'completed', completedAt: sql`NOW()` })
-    .where(eq(affiliatePayouts.id, id));
+    .where(and(eq(affiliatePayouts.id, id), inArray(affiliatePayouts.status, ['approved', 'processing'])));
+  if (completed.affectedRows !== 1) return { success: false, error: 'Status payout sudah berubah' };
 
   revalidatePath('/dashboard/affiliate/payouts');
   return { success: true };
@@ -485,10 +489,14 @@ export async function rejectPayoutRequest(prevState: any, formData: FormData) {
   const reason = ((formData.get('reason') as string) || '').trim();
   if (!reason) return { success: false, error: 'Alasan penolakan wajib diisi' };
 
-  const payout = await db.select().from(affiliatePayouts).where(eq(affiliatePayouts.id, id)).limit(1).then((r) => r[0] ?? null);
-  if (!payout) return { success: false, error: 'Payout tidak ditemukan' };
-
-  await db.transaction(async (tx) => {
+  const error = await db.transaction(async (tx) => {
+    const [payout] = await tx.select({ status: affiliatePayouts.status }).from(affiliatePayouts)
+      .where(eq(affiliatePayouts.id, id)).for('update').limit(1);
+    if (!payout) return 'Payout tidak ditemukan';
+    // Once approved the money may already be on its way: keep the commissions paid.
+    if (payout.status !== 'requested') {
+      return 'Payout ini sudah diproses dan tidak dapat ditolak';
+    }
     await tx.update(affiliatePayouts)
       .set({ status: 'rejected', failureReason: reason.slice(0, 255) })
       .where(eq(affiliatePayouts.id, id));
@@ -497,7 +505,9 @@ export async function rejectPayoutRequest(prevState: any, formData: FormData) {
     await tx.update(affiliateCommissions)
       .set({ status: 'approved', payoutId: null })
       .where(eq(affiliateCommissions.payoutId, id));
+    return null;
   });
+  if (error) return { success: false, error };
 
   revalidatePath('/dashboard/affiliate/payouts');
   return { success: true };

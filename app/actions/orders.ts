@@ -8,7 +8,7 @@ import {
   memberships, memberTiers,
 } from '@/lib/db/schema';
 import { eq, desc, sql } from 'drizzle-orm';
-import { isFreeShippingEligible, calculateRedeemAmount } from '@/lib/membership-utils';
+import { isFreeShippingEligible, POINTS_REDEEM_VALUE } from '@/lib/membership-utils';
 import { auth } from '@/lib/auth';
 import { revalidatePath } from 'next/cache';
 import { generateOrderNumber } from '@/lib/utils';
@@ -75,7 +75,11 @@ export async function createOrder(prevState: any, formData: FormData) {
   };
   const notes = (formData.get('notes') as string) || '';
   const voucherCode = ((formData.get('voucherCode') as string) || '').trim().toUpperCase() || null;
-  const pointsToRedeem = Math.max(0, Number(formData.get('pointsToRedeem') || 0));
+  const pointsToRedeem = Number(formData.get('pointsToRedeem') || 0);
+
+  if (!Number.isSafeInteger(pointsToRedeem) || pointsToRedeem < 0) {
+    return { success: false, error: 'Jumlah poin tidak valid' };
+  }
 
   try {
     // 1. Validate address
@@ -166,21 +170,26 @@ export async function createOrder(prevState: any, formData: FormData) {
 
     // 4d. Points redemption — validate dan hitung
     let redeemAmount = 0;
-    let validatedPointsToRedeem = 0;
-    if (pointsToRedeem > 0 && membership) {
+    if (pointsToRedeem > 0) {
       if (!voucherAllowsPoints) {
         return { success: false, error: 'Voucher ini tidak dapat digabung dengan penggunaan poin' };
       }
-      const memberPoints = membership.memberships.points ?? 0;
+      const memberPoints = membership?.memberships.points ?? 0;
       if (pointsToRedeem > memberPoints) {
         return { success: false, error: 'Poin tidak cukup' };
       }
       const afterVoucher = subtotal - discountAmount + actualShippingCost;
-      redeemAmount = calculateRedeemAmount(pointsToRedeem, afterVoucher);
-      validatedPointsToRedeem = pointsToRedeem;
+      redeemAmount = pointsToRedeem * POINTS_REDEEM_VALUE;
+      if (redeemAmount > afterVoucher) {
+        return { success: false, error: 'Poin yang dipakai melebihi total belanja' };
+      }
     }
 
     const total = subtotal - discountAmount - redeemAmount + actualShippingCost;
+    // Xendit cannot collect Rp0, so such an order could never be completed.
+    if (total <= 0) {
+      return { success: false, error: 'Total pembayaran harus lebih dari Rp0. Kurangi poin yang dipakai.' };
+    }
     const orderNumber = generateOrderNumber();
 
     // 4e. Attribution affiliate — dibaca dari cookie _otref, sebelum order dibuat.
@@ -218,7 +227,7 @@ export async function createOrder(prevState: any, formData: FormData) {
         voucherId,
         subtotal,
         discountAmount,
-        pointsRedeemed: validatedPointsToRedeem,
+        pointsRedeemed: pointsToRedeem,
         shippingCost: actualShippingCost,
         total,
         affiliateId: attribution?.affiliateId ?? null,
@@ -244,8 +253,8 @@ export async function createOrder(prevState: any, formData: FormData) {
         price: courierPrice,
       },
       userVoucherId,
-      pointsDebit: validatedPointsToRedeem > 0 && membership
-        ? { membershipId: membership.memberships.id, points: validatedPointsToRedeem }
+      pointsDebit: pointsToRedeem > 0 && membership
+        ? { membershipId: membership.memberships.id, points: pointsToRedeem }
         : null,
       now: pricingNow,
     });
