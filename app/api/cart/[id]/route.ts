@@ -4,6 +4,7 @@ import { db } from '@/lib/db';
 import { cartItems } from '@/lib/db/schema';
 import { eq, and } from 'drizzle-orm';
 import { getApiUser } from '@/lib/api-auth';
+import { cartRejectionStatus, setCartItemQuantity } from '@/lib/cart-service';
 
 // Verify cart item belongs to user
 async function getOwnedCartItem(cartItemId: number, userId: number) {
@@ -27,21 +28,17 @@ export async function PUT(
   try {
     const { id } = await params;
     const cartItemId = Number(id);
-    const { quantity } = await request.json();
+    const body = await request.json().catch(() => null);
+    const quantity = body?.quantity;
 
-    const item = await getOwnedCartItem(cartItemId, user.id);
-    if (!item) {
-      return NextResponse.json({ success: false, error: 'Item tidak ditemukan' }, { status: 404 });
+    const result = await setCartItemQuantity({ userId: user.id, cartItemId, quantity });
+    if (!result.ok) {
+      return NextResponse.json(
+        { success: false, error: result.error, code: result.code },
+        { status: cartRejectionStatus(result.code) },
+      );
     }
-
-    if (quantity <= 0) {
-      await db.delete(cartItems).where(eq(cartItems.id, cartItemId));
-      return NextResponse.json({ success: true, message: 'Item dihapus' });
-    }
-
-    await db.update(cartItems)
-      .set({ quantity })
-      .where(eq(cartItems.id, cartItemId));
+    if (result.removed) return NextResponse.json({ success: true, message: 'Item dihapus' });
 
     return NextResponse.json({ success: true, data: { id: cartItemId, quantity } });
   } catch (error) {

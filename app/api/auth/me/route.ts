@@ -2,7 +2,7 @@
 import { NextResponse } from 'next/server';
 import { getApiUser } from '@/lib/api-auth';
 import { db } from '@/lib/db';
-import { users } from '@/lib/db/schema';
+import { addresses, cartItems, users } from '@/lib/db/schema';
 import { eq } from 'drizzle-orm';
 import bcrypt from 'bcryptjs';
 import { z } from 'zod';
@@ -114,16 +114,19 @@ export async function DELETE(request: Request) {
 
     // Soft delete: anonymize email and set deletedAt
     const anonymousEmail = `deleted_${userRow.id}_${Date.now()}@deleted.local`;
-    await db.update(users)
-      .set({
+    // Orders stay as transaction records; saved addresses and the cart do not.
+    await db.transaction(async tx => {
+      await tx.delete(cartItems).where(eq(cartItems.userId, user.id));
+      await tx.delete(addresses).where(eq(addresses.userId, user.id));
+      await tx.update(users).set({
         email: anonymousEmail,
         name: `Deleted User ${userRow.id}`,
         phone: null,
         address: null,
         password: '', // Remove password for security
         deletedAt: new Date(),
-      })
-      .where(eq(users.id, user.id));
+      }).where(eq(users.id, user.id));
+    });
 
     return NextResponse.json({ success: true });
   } catch (error) {

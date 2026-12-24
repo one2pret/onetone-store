@@ -22,7 +22,7 @@ function mutationChain(callback: ReturnType<typeof vi.fn>) {
   chain.where = vi.fn().mockReturnValue(chain);
   chain.then = (resolve: (value: unknown) => unknown) => {
     callback();
-    return resolve(undefined);
+    return resolve([{ insertId: 1 }]);
   };
   return chain;
 }
@@ -60,6 +60,7 @@ describe('cart server actions', () => {
   it('keeps the existing quantity when buy-now ensures an existing item', async () => {
     mockSelectReturn
       .mockReturnValueOnce([activeProduct])
+      .mockReturnValueOnce([]) // no active variants
       .mockReturnValueOnce([{ id: 10, userId: 2, productId: 1, variantId: null, quantity: 1 }]);
 
     const result = await ensureCartItem(1, 1);
@@ -72,6 +73,7 @@ describe('cart server actions', () => {
   it('increments the existing quantity for the regular add-to-cart action', async () => {
     mockSelectReturn
       .mockReturnValueOnce([activeProduct])
+      .mockReturnValueOnce([]) // no active variants
       .mockReturnValueOnce([{ id: 10, userId: 2, productId: 1, variantId: null, quantity: 1 }]);
 
     const result = await addToCart(1, 1);
@@ -83,6 +85,7 @@ describe('cart server actions', () => {
   it('inserts the selected quantity when buy-now item is not in the cart', async () => {
     mockSelectReturn
       .mockReturnValueOnce([activeProduct])
+      .mockReturnValueOnce([]) // no active variants
       .mockReturnValueOnce([]);
 
     const result = await ensureCartItem(1, 1);
@@ -99,6 +102,18 @@ describe('cart server actions', () => {
     const result = await addToCart(1, 1, 5);
 
     expect(result).toEqual({ success: false, error: 'Varian tidak sesuai dengan produk' });
+    expect(mockInsert).not.toHaveBeenCalled();
+  });
+
+  it('asks for a variant when the product has active variants', async () => {
+    mockSelectReturn
+      .mockReturnValueOnce([activeProduct])
+      .mockReturnValueOnce([{ id: 5 }]);
+
+    const result = await addToCart(1, 1);
+
+    expect(result.success).toBe(false);
+    expect(result.error).toContain('varian');
     expect(mockInsert).not.toHaveBeenCalled();
   });
 

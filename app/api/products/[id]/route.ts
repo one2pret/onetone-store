@@ -1,8 +1,8 @@
 // app/api/products/[id]/route.ts
 import { NextResponse } from 'next/server';
 import { db } from '@/lib/db';
-import { products, categories } from '@/lib/db/schema';
-import { eq } from 'drizzle-orm';
+import { products, categories, productVariants } from '@/lib/db/schema';
+import { and, asc, eq, ne } from 'drizzle-orm';
 
 export async function GET(
   request: Request,
@@ -14,7 +14,11 @@ export async function GET(
     const rows = await db.select()
       .from(products)
       .leftJoin(categories, eq(products.categoryId, categories.id))
-      .where(eq(products.id, Number(id)))
+      .where(and(
+        eq(products.id, Number(id) || 0),
+        eq(products.isActive, true),
+        ne(products.channel, 'store_only'),
+      ))
       .limit(1);
 
     if (rows.length === 0) {
@@ -24,11 +28,16 @@ export async function GET(
       );
     }
 
+    const variants = await db.select().from(productVariants)
+      .where(and(eq(productVariants.productId, rows[0].products.id), eq(productVariants.isActive, true)))
+      .orderBy(asc(productVariants.id));
+
     return NextResponse.json({
       success: true,
       data: {
         ...rows[0].products,
         category: rows[0].categories,
+        variants,
       },
     });
   } catch (error) {
