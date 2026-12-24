@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { sampleOrder, sampleInvoice, sampleShipping } from '../helpers/fixtures';
+import { sampleOrder, sampleShipping } from '../helpers/fixtures';
 
 const mockSelectReturn = vi.fn();
 
@@ -45,23 +45,12 @@ vi.mock('@/lib/api-auth', () => ({
   ),
 }));
 
-vi.mock('@/lib/stock', () => ({
-  restoreStock: vi.fn(() => Promise.resolve()),
-  deductStock: vi.fn(() => Promise.resolve()),
-  validateStock: vi.fn(() => Promise.resolve({ valid: true, errors: [] })),
-}));
+vi.mock('@/lib/checkout/legacy-order-settlement', () => ({ closeUnpaidLegacyOrder: vi.fn() }));
+vi.mock('@/lib/checkout/legacy-order-repay', () => ({ repayLegacyOrder: vi.fn() }));
 
-vi.mock('@/lib/xendit', () => ({
-  expireInvoice: vi.fn(() => Promise.resolve()),
-  createInvoice: vi.fn(() => Promise.resolve({
-    id: 'inv_new',
-    invoiceUrl: 'https://xendit.co/inv_new',
-    expiryDate: '2026-01-02T00:00:00Z',
-  })),
-}));
-
-import { createInvoice, expireInvoice } from '@/lib/xendit';
-import { restoreStock } from '@/lib/stock';
+import { LegacyCheckoutRejected } from '@/lib/checkout/legacy-order-commit';
+import { repayLegacyOrder } from '@/lib/checkout/legacy-order-repay';
+import { closeUnpaidLegacyOrder } from '@/lib/checkout/legacy-order-settlement';
 import { POST as cancel } from '@/app/api/orders/[id]/cancel/route';
 import { POST as repay } from '@/app/api/orders/[id]/repay/route';
 import { GET as tracking } from '@/app/api/orders/[id]/tracking/route';
@@ -82,9 +71,8 @@ describe('Order Action APIs', () => {
 
   describe('POST /api/orders/[id]/cancel', () => {
     it('cancels waiting_payment order', async () => {
-      mockSelectReturn
-        .mockReturnValueOnce([sampleOrder]) // order
-        .mockReturnValueOnce([sampleInvoice]); // invoice
+      mockSelectReturn.mockReturnValueOnce([sampleOrder]);
+      vi.mocked(closeUnpaidLegacyOrder).mockResolvedValueOnce('closed');
 
       const response = await cancel(
         makeRequest('http://localhost/api/orders/1/cancel', { method: 'POST' }),
@@ -94,6 +82,36 @@ describe('Order Action APIs', () => {
 
       expect(response.status).toBe(200);
       expect(json.success).toBe(true);
+      expect(closeUnpaidLegacyOrder).toHaveBeenCalledWith({ orderId: 1, toStatus: 'cancelled', changedBy: 'user:2' });
+    });
+
+    it.each([
+      ['paid', 409, 'ORDER_PAID'],
+      ['not_waiting', 409, 'ORDER_CHANGED'],
+      ['provider_unavailable', 503, 'PAYMENT_PROVIDER_UNAVAILABLE'],
+    ] as const)('answers %s with %i', async (outcome, status, code) => {
+      mockSelectReturn.mockReturnValueOnce([sampleOrder]);
+      vi.mocked(closeUnpaidLegacyOrder).mockResolvedValueOnce(outcome);
+
+      const response = await cancel(
+        makeRequest('http://localhost/api/orders/1/cancel', { method: 'POST' }),
+        makeParams('1'),
+      );
+
+      expect(response.status).toBe(status);
+      expect(await response.json()).toMatchObject({ success: false, code });
+    });
+
+    it('keeps a sandbox order without voucher out of the legacy route', async () => {
+      mockSelectReturn.mockReturnValueOnce([{ ...sampleOrder, orderNumber: 'SBX-plain', voucherId: null }]);
+
+      const response = await cancel(
+        makeRequest('http://localhost/api/orders/1/cancel', { method: 'POST' }),
+        makeParams('1'),
+      );
+
+      expect(response.status).toBe(409);
+      expect(closeUnpaidLegacyOrder).not.toHaveBeenCalled();
     });
 
     it('keeps sandbox voucher cancellation out of the legacy route', async () => {
@@ -105,8 +123,7 @@ describe('Order Action APIs', () => {
       );
 
       expect(response.status).toBe(404);
-      expect(expireInvoice).not.toHaveBeenCalled();
-      expect(restoreStock).not.toHaveBeenCalled();
+      expect(closeUnpaidLegacyOrder).not.toHaveBeenCalled();
     });
 
     it('rejects cancellation for packing order', async () => {
@@ -145,10 +162,24 @@ describe('Order Action APIs', () => {
   });
 
   describe('POST /api/orders/[id]/repay', () => {
-    it('blocks repayment for a sandbox voucher order before calling the provider', async () => {
-      mockSelectReturn.mockReturnValueOnce([{ ...sampleOrder,
-        orderNumber: 'SBX-voucher', voucherId: 42, status: 'expired',
-      }]);
+    it('returns the payment URL', async () => {
+      vi.mocked(repayLegacyOrder).mockResolvedValueOnce({ paymentUrl: 'https://xendit.co/inv_new' });
+
+      const response = await repay(
+        makeRequest('http://localhost/api/orders/1/repay', { method: 'POST' }),
+        makeParams('1'),
+      );
+
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({ success: true, data: { paymentUrl: 'https://xendit.co/inv_new' } });
+      expect(repayLegacyOrder).toHaveBeenCalledWith(expect.objectContaining({
+        orderId: 1, userId: 2, payerEmail: 'john@example.com',
+      }));
+    });
+
+    it('passes a refusal through with its status and code', async () => {
+      vi.mocked(repayLegacyOrder).mockRejectedValueOnce(
+        new LegacyCheckoutRejected(409, 'Silakan buat pesanan baru', 'DISCOUNT_RELEASED'));
 
       const response = await repay(
         makeRequest('http://localhost/api/orders/1/repay', { method: 'POST' }),
@@ -156,49 +187,7 @@ describe('Order Action APIs', () => {
       );
 
       expect(response.status).toBe(409);
-      expect(createInvoice).not.toHaveBeenCalled();
-    });
-
-    it('creates new invoice for expired order', async () => {
-      mockSelectReturn
-        .mockReturnValueOnce([{ ...sampleOrder, status: 'expired', orderNumber: 'ORD001', total: '1000000' }])
-        .mockReturnValueOnce([{ id: 1, orderId: 1, productId: 1, quantity: 1, productName: 'Test' }]); // items
-
-      const response = await repay(
-        makeRequest('http://localhost/api/orders/1/repay', { method: 'POST' }),
-        makeParams('1'),
-      );
-      const json = await response.json();
-
-      expect(response.status).toBe(200);
-      expect(json.success).toBe(true);
-      expect(json.data.paymentUrl).toBe('https://xendit.co/inv_new');
-    });
-
-    it('returns existing invoice for waiting_payment with invoice', async () => {
-      mockSelectReturn
-        .mockReturnValueOnce([{ ...sampleOrder, status: 'waiting_payment' }])
-        .mockReturnValueOnce([sampleInvoice]); // existing invoice
-
-      const response = await repay(
-        makeRequest('http://localhost/api/orders/1/repay', { method: 'POST' }),
-        makeParams('1'),
-      );
-      const json = await response.json();
-
-      expect(response.status).toBe(200);
-      expect(json.data.paymentUrl).toBe(sampleInvoice.invoiceUrl);
-    });
-
-    it('rejects repay for packing order', async () => {
-      mockSelectReturn.mockReturnValueOnce([{ ...sampleOrder, status: 'packing' }]);
-
-      const response = await repay(
-        makeRequest('http://localhost/api/orders/1/repay', { method: 'POST' }),
-        makeParams('1'),
-      );
-
-      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({ success: false, code: 'DISCOUNT_RELEASED' });
     });
   });
 

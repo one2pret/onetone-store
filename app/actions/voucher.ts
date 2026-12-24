@@ -1,5 +1,6 @@
 'use server';
 
+import { voucherLimitError } from '@/lib/voucher-usage';
 import { auth } from '@/lib/auth';
 import { db } from '@/lib/db';
 import { memberships, orders, userVouchers, vouchers } from '@/lib/db/schema';
@@ -119,8 +120,9 @@ export async function validateVoucher(
   if (voucher.endsAt && now > new Date(voucher.endsAt))
     return { valid: false, error: 'Voucher sudah expired' };
 
-  if (voucher.quota !== null && (voucher.usedCount ?? 0) >= voucher.quota)
-    return { valid: false, error: 'Kuota voucher sudah habis' };
+  // Checked again under a lock when the order is committed.
+  const limitError = await voucherLimitError(db, voucher, userId);
+  if (limitError) return { valid: false, error: limitError };
 
   if ((voucher.minSpend ?? 0) > 0 && subtotal < (voucher.minSpend ?? 0))
     return {

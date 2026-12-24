@@ -3,14 +3,17 @@ import { NextResponse } from 'next/server';
 import { db } from '@/lib/db';
 import {
   orders, orderItems, invoices, shippings, addresses,
-  cartItems, products, productVariants, users,
+  cartItems, products, productVariants,
 } from '@/lib/db/schema';
 import { eq, desc, sql } from 'drizzle-orm';
 import { getApiUser } from '@/lib/api-auth';
 import { generateOrderNumber } from '@/lib/utils';
-import { validateStock, deductStock } from '@/lib/stock';
-import { createInvoice } from '@/lib/xendit';
+import { validateStock } from '@/lib/stock';
 import { resolveLegacyCheckoutShipping } from '@/lib/checkout/legacy-trusted-shipping';
+import {
+  commitLegacyOrderAtomically, issueLegacyOrderInvoice, LegacyCheckoutRejected,
+  type LegacyCheckoutLine,
+} from '@/lib/checkout/legacy-order-commit';
 import { createInternalCustomerEmail } from '@/lib/registration-utils';
 import { z } from 'zod';
 import { resolveProductPrice } from '@/lib/product-pricing';
@@ -41,7 +44,7 @@ export async function GET(request: Request) {
       ),
       db.select().from(invoices).where(
         sql`${invoices.orderId} IN (${sql.join(orderIds.map(id => sql`${id}`), sql`, `)})`
-      ),
+      ).orderBy(desc(invoices.id)),
       db.select().from(shippings).where(
         sql`${shippings.orderId} IN (${sql.join(orderIds.map(id => sql`${id}`), sql`, `)})`
       ),
@@ -167,102 +170,72 @@ export async function POST(request: Request) {
     const total = subtotal + courierPrice;
     const orderNumber = generateOrderNumber();
 
-    // 5. Create order
-    const [result] = await db.insert(orders).values({
+    // 5. CHK-ATOM-001: order, items, shipping, stock and cart clear in ONE transaction.
+    const lines: LegacyCheckoutLine[] = cart.map((row) => {
+      const pricing = resolveProductPrice({
+        ...row.products!,
+        priceModifier: row.product_variants?.priceModifier,
+        variantSalePriceOverride: row.product_variants?.salePriceOverride,
+      }, pricingNow);
+      return {
+        productId: row.cart_items.productId,
+        variantId: row.cart_items.variantId ?? null,
+        quantity: row.cart_items.quantity ?? 1,
+        productName: row.products!.name,
+        productImage: row.products!.image,
+        variantLabel: row.product_variants
+          ? `${row.product_variants.size} / ${row.product_variants.color}`
+          : null,
+        unitPrice: pricing.finalPrice,
+        regularPrice: pricing.regularPrice,
+        productDiscountAmount: pricing.discountAmount,
+      };
+    });
+
+    const { orderId } = await commitLegacyOrderAtomically({
       userId: user.id,
       orderNumber,
-      status: 'waiting_payment',
-      subtotal: String(subtotal),
-      shippingCost: String(courierPrice),
-      total: String(total),
-      willExpiredAt: sql`NOW() + INTERVAL 24 HOUR`,
-      shippingName: address.recipientName,
-      shippingPhone: address.phone,
-      shippingAddress: address.address,
-      notes: notes || null,
+      order: {
+        subtotal,
+        shippingCost: courierPrice,
+        total,
+        shippingName: address.recipientName,
+        shippingPhone: address.phone,
+        shippingAddress: address.address,
+        notes: notes || null,
+      },
+      lines,
+      shipping: {
+        recipientName: address.recipientName,
+        phone: address.phone,
+        address: address.address,
+        addressDetail: address.detail,
+        latitude: address.latitude,
+        longitude: address.longitude,
+        courierName,
+        courierCompany,
+        courierType,
+        price: courierPrice,
+      },
+      now: pricingNow,
     });
 
-    const orderId = Number(result.insertId);
-
-    // 6. Create order items
-    await db.insert(orderItems).values(
-      cart.map((row) => {
-        const pricing = resolveProductPrice({
-          ...row.products!,
-          priceModifier: row.product_variants?.priceModifier,
-          variantSalePriceOverride: row.product_variants?.salePriceOverride,
-        }, pricingNow);
-        const unitPrice = pricing.finalPrice;
-        return {
-          orderId,
-          productId: row.cart_items.productId,
-          variantId: row.cart_items.variantId,
-          productName: row.products!.name,
-          productImage: row.products!.image,
-          variantLabel: row.product_variants
-            ? `${row.product_variants.size} / ${row.product_variants.color}`
-            : null,
-          price: String(unitPrice),
-          regularPrice: String(pricing.regularPrice),
-          productDiscountAmount: String(pricing.discountAmount),
-          quantity: row.cart_items.quantity ?? 1,
-          subtotal: String(unitPrice * (row.cart_items.quantity ?? 1)),
-        };
-      }),
-    );
-
-    // 7. Create shipping record
-    await db.insert(shippings).values({
+    // 6. Xendit invoice AFTER commit. A failure voids the order and is
+    // reported as an error, never as 201 Created.
+    const invoiceResult = await issueLegacyOrderInvoice({
       orderId,
-      recipientName: address.recipientName,
-      phone: address.phone,
-      address: address.address,
-      addressDetail: address.detail,
-      latitude: address.latitude,
-      longitude: address.longitude,
-      courierName,
-      courierCompany,
-      courierType,
-      price: String(courierPrice),
+      userId: user.id,
+      orderNumber,
+      total,
+      payerEmail: user.email ?? createInternalCustomerEmail(user.phone ?? String(user.id)),
     });
-
-    // 8. Deduct stock
-    await deductStock(
-      cart.map(row => ({
-        productId: row.cart_items.productId,
-        variantId: row.cart_items.variantId ?? undefined,
-        quantity: row.cart_items.quantity ?? 1,
-      })),
-      orderId,
-    );
-
-    // 9. Clear cart
-    await db.delete(cartItems).where(eq(cartItems.userId, user.id));
-
-    // 10. Create Xendit invoice
-    let paymentUrl: string | undefined;
-    try {
-      const invoice = await createInvoice({
-        externalId: orderNumber,
-        amount: total,
-        payerEmail: user.email ?? createInternalCustomerEmail(user.phone ?? String(user.id)),
-        description: `Pembayaran order ${orderNumber}`,
-        orderId,
-      });
-
-      paymentUrl = invoice.invoiceUrl;
-
-      await db.insert(invoices).values({
-        orderId,
-        xenditId: invoice.id,
-        invoiceUrl: invoice.invoiceUrl,
-        amount: String(total),
-        status: 'pending',
-        expiredAt: new Date(invoice.expiryDate),
-      });
-    } catch (xenditError) {
-      console.error('Xendit invoice creation failed:', xenditError);
+    if (!invoiceResult.ok) {
+      return NextResponse.json(
+        { success: false, error: invoiceResult.message, code: invoiceResult.code },
+        { status: 502 },
+      );
     }
+    const paymentUrl = invoiceResult.paymentUrl;
 
     // Fetch created order
     const createdOrder = await db.select().from(orders)
@@ -277,6 +250,12 @@ export async function POST(request: Request) {
       },
     }, { status: 201 });
   } catch (error) {
+    if (error instanceof LegacyCheckoutRejected) {
+      return NextResponse.json(
+        { success: false, error: error.message, code: error.code },
+        { status: error.status },
+      );
+    }
     console.error('Create order error:', error);
     return NextResponse.json(
       { success: false, error: 'Gagal membuat order' },

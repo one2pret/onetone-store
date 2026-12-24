@@ -13,19 +13,19 @@ import type { AffiliateTier } from '@/lib/affiliate/commission';
  * Bikin satu baris affiliate_commissions per order_item, status 'pending'.
  * No-op kalau order tidak punya affiliateId (tidak ada attribution).
  */
-export async function createCommissionsForOrder(orderId: number): Promise<void> {
-  const order = await db.select().from(orders).where(eq(orders.id, orderId)).limit(1).then((r) => r[0] ?? null);
+export async function createCommissionsForOrder(orderId: number, executor: DbExecutor = db): Promise<void> {
+  const order = await executor.select().from(orders).where(eq(orders.id, orderId)).limit(1).then((r) => r[0] ?? null);
   if (!order || !order.affiliateId) return;
 
-  const affiliate = await db.select().from(affiliates).where(eq(affiliates.id, order.affiliateId)).limit(1).then((r) => r[0] ?? null);
+  const affiliate = await executor.select().from(affiliates).where(eq(affiliates.id, order.affiliateId)).limit(1).then((r) => r[0] ?? null);
   if (!affiliate || affiliate.status !== 'active') return;
 
   // Guard idempotency — kalau sudah pernah dibuat (webhook retry), jangan dobel.
-  const existing = await db.select({ id: affiliateCommissions.id }).from(affiliateCommissions)
+  const existing = await executor.select({ id: affiliateCommissions.id }).from(affiliateCommissions)
     .where(eq(affiliateCommissions.orderId, orderId)).limit(1);
   if (existing.length > 0) return;
 
-  const items = await db.select().from(orderItems)
+  const items = await executor.select().from(orderItems)
     .leftJoin(products, eq(orderItems.productId, products.id))
     .where(eq(orderItems.orderId, orderId));
 
@@ -33,7 +33,7 @@ export async function createCommissionsForOrder(orderId: number): Promise<void> 
 
   const orderSubtotal = Number(order.subtotal);
   const orderDiscount = Number(order.discountAmount ?? 0);
-  const fallbackRate = await getDefaultRatePercent();
+  const fallbackRate = await getDefaultRatePercent(executor);
 
   for (const row of items) {
     const item = row.order_items;
@@ -48,12 +48,12 @@ export async function createCommissionsForOrder(orderId: number): Promise<void> 
       productId: item.productId,
       categoryId: product?.categoryId ?? null,
       tier: affiliate.tier as AffiliateTier,
-    });
+    }, executor);
     const { ratePercent, amount } = calculateCommission(baseAmount, rule, fallbackRate);
 
     if (amount <= 0) continue;
 
-    await db.insert(affiliateCommissions).values({
+    await executor.insert(affiliateCommissions).values({
       affiliateId: affiliate.id,
       orderId,
       orderItemId: item.id,
