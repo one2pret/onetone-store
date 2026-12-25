@@ -13,6 +13,7 @@
 7. [Checkpoint integritas transaksi 2026-12-24](checkpoints/2026-12-24-transaction-integrity.md) — lima PR kode, urutan merge, handoff.
 8. [Aturan agent](../../AGENTS.md) — protokol melanjutkan development dan memperbarui knowledge.
 9. [Panduan GitHub audit](../runbooks/production-audit-github-actions-v01.md), [panduan host auditor](../runbooks/production-readiness-auditor-v01.md), dan [gate release terkontrol](../checkout/atomic-voucher-controlled-release.md).
+10. [Latihan backup dan restore](../runbooks/backup-restore-rehearsal-v01.md) dan [UAT staging integritas transaksi](../uat/staging-transaction-integrity-v01.md) — langkah operator sebelum dan sesudah deploy staging.
 
 ## Pembagian knowledge antar repository
 
