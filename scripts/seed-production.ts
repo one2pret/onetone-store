@@ -1,6 +1,7 @@
 // scripts/seed-production.ts
-// Jalankan: npx tsx scripts/seed-production.ts
+// Jalankan: SEED_ADMIN_EMAIL=... SEED_ADMIN_PASSWORD=... npx tsx scripts/seed-production.ts
 // Fungsi: Insert data awal untuk production (admin user + store settings + couriers)
+// Email dan password admin wajib dari environment. Jangan menulis kredensial di file ini.
 
 import { drizzle } from 'drizzle-orm/mysql2';
 import mysql from 'mysql2/promise';
@@ -8,11 +9,19 @@ import bcrypt from 'bcryptjs';
 import * as schema from '../lib/db/schema';
 
 // ── Konfigurasi ───────────────────────────────────────────────────────────────
-const ADMIN = {
-  name: 'Admin OneTone',
-  email: 'admin@kanuraga.web.id',   // ← ganti sesuai kebutuhan
-  password: 'OnetoneAdmin@123456',            // ← ganti password kuat sebelum jalankan!
-};
+const MIN_ADMIN_PASSWORD_LENGTH = 16;
+
+function readAdminConfig() {
+  const email = process.env.SEED_ADMIN_EMAIL?.trim();
+  const password = process.env.SEED_ADMIN_PASSWORD ?? '';
+  if (!email || !email.includes('@')) {
+    throw new Error('SEED_ADMIN_EMAIL wajib diisi dengan email admin yang valid.');
+  }
+  if (password.length < MIN_ADMIN_PASSWORD_LENGTH) {
+    throw new Error(`SEED_ADMIN_PASSWORD wajib diisi, minimal ${MIN_ADMIN_PASSWORD_LENGTH} karakter.`);
+  }
+  return { name: 'Admin OneTone', email, password };
+}
 
 const STORE_SETTINGS = [
   { key: 'store_name',     value: 'OneTone Store' },
@@ -35,6 +44,7 @@ const COURIERS = [
 
 // ── Main ──────────────────────────────────────────────────────────────────────
 async function main() {
+  const ADMIN = readAdminConfig();
   console.log('🌱 Seeding production database...\n');
 
   const connection = await mysql.createConnection({
@@ -93,8 +103,7 @@ async function main() {
   console.log('================================================');
   console.log(`\n📋 Ringkasan:`);
   console.log(`   Email admin : ${ADMIN.email}`);
-  console.log(`   Password    : ${ADMIN.password}`);
-  console.log(`\n⚠️  Segera ganti password setelah login pertama!`);
+  console.log('   Password    : (dari SEED_ADMIN_PASSWORD, tidak ditampilkan)');
 
   await connection.end();
 }

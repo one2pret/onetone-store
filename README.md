@@ -152,7 +152,7 @@ CRON_SECRET=your-cron-secret
 ### Push Schema & Seed
 ```bash
 pnpm db:push
-pnpm db:seed
+SEED_CONFIRM_WIPE=yes pnpm db:seed   # hanya database lokal: menghapus semua tabel
 ```
 
 ### Run Development
@@ -164,10 +164,7 @@ Buka http://localhost:3000
 
 ## Demo Accounts
 
-| Role | Email | Password |
-|------|-------|----------|
-| Customer | john@example.com | password123 |
-| Admin | admin@store.com | password123 |
+Akun demo hanya ada di database lokal yang diisi `pnpm db:seed` (lihat `lib/db/seed.ts`). Seed itu menghapus semua tabel dan menolak berjalan di production atau staging. Akun admin production dibuat terpisah dengan `scripts/seed-production.ts`, yang membaca email dan password dari environment.
 
 ## Project Structure
 

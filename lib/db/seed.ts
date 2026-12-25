@@ -22,7 +22,20 @@ function hoursFromNow(hours: number): Date {
   return new Date(Date.now() + hours * 60 * 60 * 1000);
 }
 
+// Seed ini MENGHAPUS semua tabel lalu mengisi data demo dengan password yang
+// tertulis di repo publik. Hanya untuk database lokal atau database uji sekali pakai.
+function assertSafeToSeed() {
+  const env = [process.env.NODE_ENV, process.env.APP_ENV].map(v => (v ?? '').toLowerCase());
+  if (env.includes('production') || env.includes('staging')) {
+    throw new Error('lib/db/seed.ts menolak berjalan saat NODE_ENV/APP_ENV production atau staging.');
+  }
+  if (process.env.SEED_CONFIRM_WIPE !== 'yes') {
+    throw new Error('lib/db/seed.ts menghapus semua data. Set SEED_CONFIRM_WIPE=yes hanya untuk database lokal.');
+  }
+}
+
 async function seed() {
+  assertSafeToSeed();
   console.log('🌱 Seeding database with realistic data...\n');
 
   // ==========================================
