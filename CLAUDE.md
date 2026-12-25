@@ -286,10 +286,7 @@ CRON_SECRET=
 
 ## Demo Accounts
 
-| Role | Email | Password |
-|------|-------|---------|
-| Admin | admin@store.com | password123 |
-| Customer | john@example.com | password123 |
+Akun demo hanya ada di database lokal yang diisi `pnpm db:seed` (lihat `lib/db/seed.ts`). Seed itu menghapus semua tabel dan menolak berjalan di production atau staging. Akun admin production dibuat terpisah dengan `scripts/seed-production.ts`, yang membaca email dan password dari environment.
 
 ---
 

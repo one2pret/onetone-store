@@ -168,8 +168,10 @@ pnpm install
 # Push schema ke database
 pnpm db:push
 
-# Seed data awal (demo products, categories, users)
-pnpm db:seed
+# JANGAN jalankan `pnpm db:seed` di server production atau staging: seed itu
+# menghapus semua tabel dan membuat akun demo dengan password publik.
+# Untuk admin pertama di production:
+#   SEED_ADMIN_EMAIL=... SEED_ADMIN_PASSWORD=... npx tsx scripts/seed-production.ts
 
 # Build production
 pnpm build
@@ -483,7 +485,4 @@ sudo chown -R $USER:$USER /var/www/next-olshop
 
 ## Demo Accounts
 
-| Role | Email | Password |
-|------|-------|----------|
-| Admin | admin@store.com | password123 |
-| Customer | john@example.com | password123 |
+Akun demo hanya ada di database lokal yang diisi `pnpm db:seed` (lihat `lib/db/seed.ts`). Seed itu menghapus semua tabel dan menolak berjalan di production atau staging. Akun admin production dibuat terpisah dengan `scripts/seed-production.ts`, yang membaca email dan password dari environment.
