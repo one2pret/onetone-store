@@ -19,15 +19,15 @@
 | Xendit TEST, replay PAID | **OPERATOR-REPORTED PASS TERBATAS** | Pengguna sebelumnya melaporkan transaksi sandbox dan replay PAID tunggal, tanpa pergerakan stok tambahan. Cocokkan ulang dengan bukti DB/provider TEST sebelum sign-off matriks resmi. |
 | Atomic voucher EXPIRED / replay | **UAT NOT VERIFIED** | Provider-backed EXPIRED dan replay lengkap belum dibuktikan selesai untuk rangkaian kandidat. |
 | Xendit dan Biteship LIVE | **UNVERIFIED** | Aktivasi kredensial, webhook delivery, booking kurir, refund/expiry, dan order fulfillment nyata memerlukan UAT/approval tersendiri. |
-| Checkout production web + API | **HARDENING REQUIRED** | Jalur lama punya transaksi terpisah, pricing/stock dan invoice failure risks; lihat [audit checkout](../checkout-production-preflight-v01.md). |
+| Checkout production web + API | **HARDENING REQUIRED (runtime)** | Runtime production masih memakai jalur lama dengan transaksi terpisah, pricing/stock dan invoice failure risks; lihat [audit checkout](../checkout-production-preflight-v01.md). Perbaikannya sudah di `main` (baris di bawah) tetapi belum dirilis. |
 | Mobile production transactions | **NOT APPROVED** | Read-only beta bukan bukti checkout Android LIVE; cek status saat ini langsung pada repo private `one2pret/onetone-mobile`. |
 | Ongkir server-trusted di checkout legacy (web + `POST /api/orders`) | **FIXED DI `main`, BELUM DEPLOY** | Ditemukan 2026-12-19 (`SEC-CHK-001`). [PR #107](https://github.com/one2pret/onetone-store/pull/107) merged ke `main` 2026-12-21 (`0137ae6`). Source `production` dan runtime yang berjalan masih memakai nilai ongkir dari client sampai rilis terkendali. |
-| Integritas pembayaran, checkout, dan webhook legacy | **MERGED_NOT_DEPLOYED** | `CHK-ATOM-001` ([#109](https://github.com/one2pret/onetone-store/pull/109)), `SEC-AUTHZ-001` dan `SEC-WH-002` ([#110](https://github.com/one2pret/onetone-store/pull/110)), `PAY-WH-001` ([#111](https://github.com/one2pret/onetone-store/pull/111)). Runtime tidak berubah sampai rilis terkendali. |
+| Integritas pembayaran, checkout, dan webhook legacy | **MERGED_NOT_DEPLOYED** | `CHK-ATOM-001` ([#109](https://github.com/one2pret/onetone-store/pull/109)), `SEC-AUTHZ-001` dan `SEC-WH-002` ([#110](https://github.com/one2pret/onetone-store/pull/110)), `PAY-WH-001` ([#111](https://github.com/one2pret/onetone-store/pull/111)), `VCH-QUOTA-001`, `PTS-CAP-001` dan `AFF-PAY-001` ([#114](https://github.com/one2pret/onetone-store/pull/114)). Runtime tidak berubah sampai rilis terkendali. |
 | Proteksi branch `main`/`production` | **NOT CONFIGURED (API)** | `GOV-BP-001`; perlu setting owner. |
 
 ## Status branch dan deployment
 
-- `main` dan `production` **diverged**, bukan sekadar tertinggal satu PR. Perbandingan 2026-12-19 menunjukkan `main` 248 commit ahead dan 3 behind relatif `production` (240/3 pada checkpoint 2026-12-08). **Jangan mass-merge main → production** tanpa audit delta dan rencana migrasi/rollback.
+- `main` dan `production` **diverged**, bukan sekadar tertinggal satu PR. Perbandingan 2026-12-25 menunjukkan `main` 263 commit ahead dan 3 behind relatif `production` (248/3 pada 2026-12-19, 240/3 pada checkpoint 2026-12-08). **Jangan mass-merge main → production** tanpa audit delta dan rencana migrasi/rollback.
 - PR #102 masuk ke branch `production`; PR #103–104 masuk ke `main`. Tidak ada bukti bahwa tiga PR ini mengganti image aplikasi yang sedang berjalan atau mengaktifkan pembayaran LIVE.
 - Dokumentasi historis `docs/checkout/go-live-readiness-review.md` bertanggal November; beberapa klaimnya tentang auto-deploy production sudah superseded oleh PR #102. Gunakan checkpoint ini dan HEAD aktual untuk status terbaru.
 
@@ -37,7 +37,7 @@
 2. ~~**Jalankan GitHub Actions audit**~~ — **SELESAI 2026-12-09**, hasil `UNVERIFIED` (exit 3) sesuai harapan.
 3. **Backup + restore rehearsal** (dimajukan sebelum DB preflight, lihat [`D-REL-005`](DECISIONS.md)) dengan checksum, restore ke container sekali-pakai tanpa network, dan pencocokan jumlah baris per tabel; pisahkan otorisasi backup dari deployment.
 4. **Production DB Preflight v0.2**: pemeriksaan SELECT-only atas riwayat migrasi, checkpoint dan skema dengan identitas DB khusus read-only; snapshot sumber dan clone disposable. Tidak menjalankan migrator terhadap DB production.
-5. **Checkout hardening** web dan API (register `SEC-CHK-001`, `CHK-ATOM-001`, `PAY-WH-001`): trusted quote, inventori/stock & voucher/points transactional consistency, order/invoice recovery, Xendit PAID/EXPIRED idempotency, Biteship booking/tracking. UAT TEST pada staging.
+5. **Checkout hardening** web dan API (register `SEC-CHK-001`, `CHK-ATOM-001`, `PAY-WH-001`; kode sudah merged ke `main` per 2026-12-24, belum deploy): trusted quote, inventori/stock & voucher/points transactional consistency, order/invoice recovery, Xendit PAID/EXPIRED idempotency, Biteship booking/tracking. UAT TEST pada staging.
 6. **Controlled release** manual dengan immutable image digest, environment approval, smoke checks, lalu hanya setelah owner mengizinkan: satu order/pembayaran dan pengiriman LIVE yang terkontrol.
 7. **Soft launch website dahulu**, mobile rollout setelah API/checkout auth dan perangkat Android lulus UAT; terbitkan laporan owner berbasis evidence.
 
