@@ -2,6 +2,7 @@
 
 - **ID:** `INV-001`
 - **Snapshot:** 2026-12-19 (UTC), dibuat oleh agent dari GitHub API dan source code. Angka branch/commit adalah snapshot, bukan fakta permanen.
+- **Pembaruan 2026-12-24:** PR #107–#111 dan #114 merged; `main=9d474bb`. Terbuka: #112 dan #113. Repo knowledge lama ("OneTone AI Knowledge Starter") dicari pada 200 repo yang paling baru di-push dan tidak ditemukan; daftar masih berlanjut, jadi belum bisa dipastikan tidak ada. Audit webhook kurir selesai (`SEC-WH-002`). Rincian: [`REL-003`](checkpoints/2026-12-24-transaction-integrity.md).
 - **Jenis bukti:** `GITHUB VERIFIED` kecuali disebut lain. Status runtime VPS **tidak** dibaca langsung oleh agent (tidak ada akses VPS).
 - **Privasi:** repo ini public. Tidak ada IP, hostname privat, credential, data pelanggan atau isi env di dokumen ini.
 
