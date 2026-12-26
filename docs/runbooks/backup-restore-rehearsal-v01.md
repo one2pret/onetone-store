@@ -1,7 +1,7 @@
 # Latihan backup dan restore database v0.1
 
 - **Register:** `OPS-BKP-001`, keputusan [`D-REL-005`](../knowledge/DECISIONS.md)
-- **Status:** panduan. Belum pernah dijalankan di staging maupun production.
+- **Status:** dijalankan di staging 2026-12-26, LULUS (lihat [Riwayat latihan](#riwayat-latihan)). Belum dijalankan di production.
 - **Dijalankan oleh:** operator dengan akses SSH dan Docker di host terkait.
 
 Latihan ini membuktikan bahwa sebuah backup benar-benar bisa dipulihkan: dump terenkripsi, checksum, restore ke container sekali pakai tanpa jaringan, lalu pencocokan jumlah baris dan isi tiap tabel. Database asal hanya dibaca.
@@ -17,7 +17,7 @@ Berhenti jika salah satu pemeriksaan gagal. Jangan menjalankan `docker compose d
 
 ## 1. Pilih target dan periksa host
 
-Jalankan semua langkah dalam **satu sesi `bash`** yang sama, sebagai user yang boleh memakai Docker. Jalankan blok satu per satu dan baca hasilnya sebelum lanjut.
+Jalankan semua langkah dalam **satu sesi `bash`** yang sama, sebagai user yang boleh memakai Docker. Jalankan blok satu per satu dan baca hasilnya sebelum lanjut. Variabel dan fungsi hilang bila koneksi SSH putus, jadi sebaiknya jalankan di dalam `tmux` atau `screen`.
 
 | Variabel | Staging | Production |
 | --- | --- | --- |
@@ -113,13 +113,13 @@ docker run -d --name "$CLONE" --network none \
   -e MYSQL_ROOT_PASSWORD -e MYSQL_DATABASE="$CLONE_DB" \
   "$(docker inspect --format '{{.Image}}' "$SRC")"
 for _ in $(seq 60); do
-  docker exec "$CLONE" sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysqladmin -uroot -h127.0.0.1 --silent ping' && break
+  docker exec "$CLONE" sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysqladmin -uroot -h127.0.0.1 --silent ping' 2>/dev/null && break
   sleep 2
 done
 docker inspect --format 'network={{.HostConfig.NetworkMode}}' "$CLONE"
 ```
 
-Hasil terakhir harus `network=none`. Restore memakai file terenkripsi, bukan dump sementara, supaya yang diuji adalah file yang akan disimpan.
+Hasil terakhir harus `network=none`. Pesan gpg `directory '.../.gnupg' created` pada pemakaian pertama wajar. Restore memakai file terenkripsi, bukan dump sementara, supaya yang diuji adalah file yang akan disimpan.
 
 ```bash
 START="$(date +%s)"
@@ -168,7 +168,7 @@ done
 unset DATABASE_URL
 ```
 
-Kedua run harus menampilkan `"status":"PASS"`, dan run kedua `applied: 0`. Dari `a42049a` (deploy staging terakhir, 2026-11-27) sampai `9d474bb` tidak ada migrasi baru, jadi run pertama juga diharapkan `applied: 0`. Angka lain berarti kondisi staging berbeda dari catatan: berhenti dan ikuti [rekonsiliasi migrasi](../checkout/staging-migration-reconciliation-v11.md).
+Kedua run harus menampilkan `"status":"PASS"`, dan run kedua `applied: 0`. Dari `a42049a` (deploy staging terakhir, 2026-11-27) sampai `b6fe53f` tidak ada migrasi baru, jadi run pertama juga diharapkan `applied: 0`. Angka lain berarti kondisi staging berbeda dari catatan: berhenti dan ikuti [rekonsiliasi migrasi](../checkout/staging-migration-reconciliation-v11.md).
 
 ## 8. Simpan bukti
 
@@ -223,5 +223,19 @@ Restore ke staging atau production **di luar panduan ini** dan butuh persetujuan
 | --- | --- |
 | Perintah dump, enkripsi, restore, sidik jari, dan perbandingan pada MySQL 8.0.46 lokal dengan data contoh (46 tabel); satu baris yang sengaja diubah di clone terdeteksi | TESTED lokal |
 | Migrator terhadap clone, riwayat kanonik dan baseline lama | TESTED lokal |
-| Perintah Docker (`docker run`, `--network none`, `--network container:`) | Belum diuji; Docker tidak tersedia di lingkungan penulisan |
-| Staging dan production | Belum dijalankan |
+| Perintah Docker (`docker run`, `--network none`, `--network container:`) | Diuji di staging 2026-12-26 |
+| Staging | LULUS 2026-12-26 |
+| Production | Belum dijalankan |
+
+## Riwayat latihan
+
+Hanya angka, waktu, dan checksum. Dump, passphrase, dan isi tabel tidak pernah dicatat di repo.
+
+### Staging, 2026-12-26
+
+- **Host:** `vm-7-242-ubuntu`, sumber `onetone-db` (MySQL 8.0.46), Compose `/opt/onetone-store/docker-compose.yml`, data 209 MB. Operator: owner.
+- **Backup** (langkah 4): mulai `20261226T072851Z`, status dump `0 0 0`, 21 detik, 46 tabel, sidik jari sebelum dan sesudah sama. SHA-256 file terenkripsi `17c537673a92246db1705d6e13c1f4d0f5e0cfdaf32f1e204a4652c0a1602b4f`.
+- **Restore** (langkah 5–6): clone `network=none`, checksum file cocok, status restore `0 0`, 4 detik. Tabel sumber 46, clone 46, stabil 46, berbeda 0.
+- **Migrator** (langkah 7): image `sha256:1923ce26e62d983f5b60c9c54e1fe48163f9c6af3478bb62a4c11ba12c619c95`, label revisi `b6fe53f`. Riwayat migrasi staging memakai baseline lama (`__drizzle_migrations` 6 baris, kolom ketiga `1`), jadi `MODE=--legacy-clone-baseline`. Dua run: `{ previous: 21, applied: 0 }`, `mysql_runtime_schema` PASS tanpa kolom, index, foreign key, atau check yang hilang.
+- **Bukti** (langkah 8): `release-evidence/b6fe53f927aa8e37b1eea70246857bedf1b750e0.staging-rehearsal`, `hasil=LULUS`, SHA-256 `6f6de7d5f2563a1f5f334fb1179e4fed74ce4a8e40b0539b193728ff34ac6892`. Berlaku hanya untuk `main=b6fe53f`; deploy staging dengan baseline ini perlu `legacy_baseline_confirm` dicentang.
+- **Salinan dan pembersihan** (langkah 9): backup dan `.sha256` disalin ke perangkat owner, `sha256sum --check` OK. Container latihan dan passphrase sementara dihapus. Tidak ada container staging yang di-restart, dan tidak ada deploy.
