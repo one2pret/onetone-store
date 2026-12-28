@@ -2,7 +2,7 @@
 import { NextResponse } from 'next/server';
 import { db } from '@/lib/db';
 import { products, categories } from '@/lib/db/schema';
-import { eq, like, sql, and } from 'drizzle-orm';
+import { eq, like, sql, and, desc, ne } from 'drizzle-orm';
 
 // GET /api/products?category=slug&featured=true&search=keyword&page=1&limit=20
 export async function GET(request: Request) {
@@ -18,7 +18,8 @@ export async function GET(request: Request) {
     const offset = (page - 1) * limit;
 
     // Build conditions
-    const conditions = [eq(products.isActive, true)];
+    // store_only products are sold in the brand store, not in this catalog.
+    const conditions = [eq(products.isActive, true), ne(products.channel, 'store_only')];
 
     if (featured === 'true') {
       conditions.push(eq(products.isFeatured, true));
@@ -39,6 +40,8 @@ export async function GET(request: Request) {
       .from(products)
       .leftJoin(categories, eq(products.categoryId, categories.id))
       .where(and(...conditions))
+      // The id breaks ties, so a product never repeats or goes missing between pages.
+      .orderBy(desc(products.createdAt), desc(products.id))
       .limit(limit)
       .offset(offset);
 
