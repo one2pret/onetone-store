@@ -71,7 +71,7 @@ export default async function PosSessionDetailPage({ params }: Props) {
           {closedAt && ` → Ditutup ${closedAt.toLocaleString("id-ID")}`}
         </p>
         <p className="mt-2 text-sm text-muted-foreground">
-          Event: {detail.salesEvent ? <Link href="/dashboard/reports/events" className="text-foreground underline underline-offset-4">{detail.salesEvent.name} · {detail.salesEvent.code}</Link> : "Penjualan reguler"}
+          Event: {detail.salesEvent ? <Link href="/dashboard/sales-events" className="text-foreground underline underline-offset-4">{detail.salesEvent.name} · {detail.salesEvent.code}</Link> : "Penjualan reguler"}
         </p>
       </div>
 

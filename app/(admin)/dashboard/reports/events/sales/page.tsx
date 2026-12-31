@@ -32,7 +32,7 @@ export default async function EventSalesPage({ searchParams }: { searchParams: P
   }
   return <div className="min-w-0 space-y-6">
     <header>
-      <Link href="/dashboard/reports/events" className={link}>Kelola event</Link>
+      <Link href="/dashboard/sales-events" className={link}>Kelola event</Link>
       <h1 className="mt-3 text-balance text-xl font-bold text-foreground md:text-2xl">Omzet Sales Event / Bazaar</h1>
       <p className="mt-1 text-sm text-foreground">Bandingkan hasil penjualan acara, lalu pilih satu event untuk melihat kontribusi kasir dan hasil harian.</p>
     </header>

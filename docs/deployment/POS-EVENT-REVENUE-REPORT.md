@@ -1,6 +1,6 @@
 # Laporan omzet Sales Event / Bazaar
 
-Route admin: `/dashboard/reports/events/sales`. Buka **Laporan > Sales Event / Bazaar > Lihat laporan omzet event**.
+Route admin: `/dashboard/reports/events/sales`. Buka **Laporan > Omzet Sales Event / Bazaar**, atau dari menu **Sales Event** pilih **Lihat laporan omzet event**.
 
 ## Cakupan
 

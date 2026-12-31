@@ -10,7 +10,7 @@ import { salesEventCanTransition, salesEventSchema, type SalesEventInput } from 
 class EventValidationError extends Error {}
 
 function revalidateEvents() {
-  revalidatePath("/dashboard/reports/events");
+  revalidatePath("/dashboard/sales-events");
   revalidatePath("/dashboard/pos/sessions");
   revalidatePath("/pos");
 }

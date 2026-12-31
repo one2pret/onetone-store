@@ -4,7 +4,7 @@ Lanjutan laporan omzet event dijelaskan di [POS-EVENT-REVENUE-REPORT.md](./POS-E
 
 ## Ruang lingkup
 
-Admin mengelola event melalui **Laporan > Sales Event / Bazaar** (`/dashboard/reports/events`). Kasir memilih event opsional ketika membuka sesi POS. Relasinya `sales_events -> pos_sessions -> orders`; tidak ada kolom event di orders. Identitas kasir dan perhitungan checkout, stok, poin, voucher, retur, dan Z-report tidak diganti.
+Admin mengelola event melalui menu **Sales Event** di sidebar admin (`/dashboard/sales-events`). Alamat lama `/dashboard/reports/events` dialihkan ke sana; laporan omzet event tetap di **Laporan** (`/dashboard/reports/events/sales`). Kasir memilih event opsional ketika membuka sesi POS. Relasinya `sales_events -> pos_sessions -> orders`; tidak ada kolom event di orders. Identitas kasir dan perhitungan checkout, stok, poin, voucher, retur, dan Z-report tidak diganti.
 
 Tahap ini belum menyediakan laporan omzet per event, target penjualan, grafik, atau pemilihan kasir berbeda dari akun login. Laporan kasir sebelumnya tetap tersedia. Refund untuk laporan kinerja tetap harus mengikuti order dan sesi penjualan asal, bukan petugas pemroses refund.
 
@@ -14,6 +14,7 @@ Tahap ini belum menyediakan laporan omzet per event, target penjualan, grafik, a
 - Event baru berstatus Draft atau Aktif. Draft dapat diaktifkan/dibatalkan; Aktif dapat diselesaikan/dibatalkan. Status terminal tidak dapat dibuka ulang.
 - Hanya event Aktif dengan `starts_at <= sekarang < ends_at` dapat dipilih. Validasi diulang di server saat membuka sesi, bukan hanya dropdown.
 - Periode membatasi sesi baru, bukan transaksi pada sesi yang sudah dibuka. Kasir tetap harus menutup sesi tersebut.
+- Form Buka Kasir memperbarui daftar event sendiri tanpa memuat ulang halaman: tiap 30 detik selama form terlihat, saat tab atau aplikasi kasir kembali aktif, dan lewat tombol **Perbarui daftar event**. Event yang tidak lagi aktif dilepas dari pilihan. Sesi yang sudah terbuka tetap memakai event awalnya.
 - Lokasi default event hanyalah pilihan awal. Sumber stok sesungguhnya tetap `pos_sessions.location_id`, sehingga kasir dapat memilih lokasi POS aktif lain.
 - Detail event (termasuk periode, nama, venue, kode, lokasi default, catatan) terkunci setelah sesi pertama. Untuk konteks berbeda, buat event dan sesi baru. Tidak ada aksi pemindahan sesi atau penghapusan event.
 - Semua sesi event harus ditutup sebelum event diselesaikan/dibatalkan. Pembukaan sesi dan perubahan event memakai lock row event yang sama; pembukaan satu akun juga diserialisasi melalui lock row user.
