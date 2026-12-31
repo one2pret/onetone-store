@@ -103,7 +103,7 @@ export async function openSession(input: { locationId: number; salesEventId?: nu
     });
     revalidatePath("/pos");
     revalidatePath("/dashboard/pos/sessions");
-    revalidatePath("/dashboard/reports/events");
+    revalidatePath("/dashboard/sales-events");
     return { success: true, sessionId };
   } catch (error) {
     return { success: false, error: error instanceof SessionValidationError ? error.message : "Sesi kasir belum dapat dibuka. Coba lagi." };
@@ -245,7 +245,7 @@ export async function closeSession(input: {
 
   revalidatePath("/pos");
   revalidatePath("/dashboard/pos/sessions");
-  revalidatePath("/dashboard/reports/events");
+  revalidatePath("/dashboard/sales-events");
 
   return {
     success: true,

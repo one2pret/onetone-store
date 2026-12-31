@@ -3,21 +3,29 @@
 // components/pos/OpenSessionForm.tsx
 // Form buka sesi kasir — input modal awal (uang di laci).
 // Ini tampil kalau kasir belum punya sesi aktif.
+// Daftar Sales Event diperbarui sendiri (berkala, saat tab/aplikasi kembali
+// aktif, atau lewat tombol) supaya event yang baru diaktifkan admin muncul
+// tanpa memuat ulang halaman, termasuk di dalam WebView APK kasir.
 
-import { useState, useTransition } from "react";
+import { useCallback, useEffect, useRef, useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { toast } from "sonner";
 import { openSession } from "@/app/actions/pos-sessions";
+import { getActiveSalesEvents } from "@/app/actions/sales-events";
 import { formatRupiah } from "@/lib/utils";
-import { Calculator, Printer, Wallet, User } from "lucide-react";
+import { Calculator, Printer, Wallet, User, RefreshCw } from "lucide-react";
 
 const QUICK_AMOUNTS = [0, 50000, 100000, 200000, 500000, 1000000];
+/** Jeda pembaruan otomatis daftar event selama form terlihat. */
+export const SALES_EVENT_REFRESH_MS = 30_000;
+
+type SalesEventOption = { id: number; code: string; name: string; venueName: string | null; inventoryLocationId: number | null };
 
 interface Props {
   cashierName?: string;
   locations: { id: number; name: string; code: string }[];
-  salesEvents?: { id: number; code: string; name: string; venueName: string | null; inventoryLocationId: number | null }[];
+  salesEvents?: SalesEventOption[];
 }
 
 export function OpenSessionForm({ cashierName, locations, salesEvents = [] }: Props) {
@@ -27,6 +35,49 @@ export function OpenSessionForm({ cashierName, locations, salesEvents = [] }: Pr
   const [notes, setNotes] = useState("");
   const [locationId, setLocationId] = useState(locations[0]?.id ?? 0);
   const [salesEventId, setSalesEventId] = useState(0);
+  const [events, setEvents] = useState<SalesEventOption[]>(salesEvents);
+  const [refreshingEvents, setRefreshingEvents] = useState(false);
+  const selectedEventRef = useRef(0);
+  const refreshInFlight = useRef(false);
+
+  useEffect(() => { selectedEventRef.current = salesEventId; }, [salesEventId]);
+
+  const refreshEvents = useCallback(async (manual = false) => {
+    if (refreshInFlight.current) return;
+    refreshInFlight.current = true;
+    if (manual) setRefreshingEvents(true);
+    try {
+      const next = await getActiveSalesEvents();
+      setEvents(next);
+      const selected = selectedEventRef.current;
+      if (selected && !next.some(item => item.id === selected)) {
+        setSalesEventId(0);
+        toast.error("Event yang dipilih sudah tidak aktif. Pilih event lain atau penjualan reguler.");
+      } else if (manual) {
+        toast.success(next.length ? `Daftar event diperbarui (${next.length} event aktif)` : "Daftar event diperbarui. Belum ada event aktif.");
+      }
+    } catch {
+      // Koneksi putus atau aplikasi baru dirilis: biarkan daftar lama, coba lagi nanti.
+      if (manual) toast.error("Daftar event belum dapat diperbarui. Periksa koneksi lalu coba lagi.");
+    } finally {
+      refreshInFlight.current = false;
+      if (manual) setRefreshingEvents(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    const refreshIfVisible = () => {
+      if (document.visibilityState === "visible") void refreshEvents();
+    };
+    const timer = window.setInterval(refreshIfVisible, SALES_EVENT_REFRESH_MS);
+    window.addEventListener("focus", refreshIfVisible);
+    document.addEventListener("visibilitychange", refreshIfVisible);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", refreshIfVisible);
+      document.removeEventListener("visibilitychange", refreshIfVisible);
+    };
+  }, [refreshEvents]);
 
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -48,6 +99,8 @@ export function OpenSessionForm({ cashierName, locations, salesEvents = [] }: Pr
         router.refresh();
       } else {
         toast.error(result.error ?? "Gagal buka sesi");
+        // Event bisa saja baru dinonaktifkan atau periodenya habis.
+        if (salesEventId) void refreshEvents();
       }
     });
   }
@@ -75,18 +128,33 @@ export function OpenSessionForm({ cashierName, locations, salesEvents = [] }: Pr
           </div>
 
           <div>
-            <label htmlFor="salesEventId" className="mb-2 block text-sm font-medium text-slate-700">Sales Event / Bazaar</label>
+            <div className="mb-2 flex items-center justify-between gap-2">
+              <label htmlFor="salesEventId" className="block text-sm font-medium text-slate-700">Sales Event / Bazaar</label>
+              <button
+                type="button"
+                onClick={() => void refreshEvents(true)}
+                disabled={refreshingEvents}
+                aria-busy={refreshingEvents}
+                className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-slate-200 px-2.5 text-xs font-medium text-slate-700 transition hover:bg-slate-50 disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+              >
+                <RefreshCw className={`h-3.5 w-3.5${refreshingEvents ? " animate-spin" : ""}`} aria-hidden="true" />
+                {refreshingEvents ? "Memperbarui..." : "Perbarui daftar event"}
+              </button>
+            </div>
             <select id="salesEventId" value={salesEventId} onChange={event => {
               const selectedId = Number(event.target.value);
               setSalesEventId(selectedId);
-              const defaultLocationId = salesEvents.find(item => item.id === selectedId)?.inventoryLocationId;
+              const defaultLocationId = events.find(item => item.id === selectedId)?.inventoryLocationId;
               if (defaultLocationId && locations.some(location => location.id === defaultLocationId)) setLocationId(defaultLocationId);
             }} className="min-h-11 w-full rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-sm font-medium text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary">
               <option value={0}>Penjualan reguler (tanpa event)</option>
-              {salesEvents.map(event => <option key={event.id} value={event.id}>{event.name} · {event.code}</option>)}
+              {events.map(event => <option key={event.id} value={event.id}>{event.name} · {event.code}</option>)}
             </select>
             <p className="mt-1.5 text-xs text-slate-600">
-              {salesEvents.length ? "Hanya event aktif dalam periode yang bisa dipilih. Event sesi tidak dapat diganti; tutup sesi dan buka sesi baru untuk berpindah event." : "Belum ada event aktif dalam periode ini. Sesi reguler tetap dapat dibuka."}
+              {events.length
+                ? "Hanya event berstatus Aktif yang periodenya sedang berjalan yang bisa dipilih. Event sesi tidak dapat diganti; tutup sesi dan buka sesi baru untuk berpindah event."
+                : "Belum ada event yang bisa dipilih. Event muncul di sini setelah admin mengubah statusnya menjadi Aktif dan jam mulainya (WIB) sudah lewat. Sesi reguler tetap dapat dibuka."}
+              {" "}Daftar ini diperbarui otomatis.
             </p>
           </div>
 
