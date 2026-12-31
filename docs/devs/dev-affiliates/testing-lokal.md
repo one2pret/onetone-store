@@ -83,7 +83,7 @@ Di **browser/incognito yang sama** (yang baru klik link tadi, cookie `_otref` ma
 
 **Cek attribution masuk ke order:**
 ```bash
-mysql -h 127.0.0.1 -uroot -padminpwd onetone_store_db -e "
+mysql -h 127.0.0.1 -uroot -p onetone_store_db -e "
 SELECT id, order_number, status, affiliate_id, affiliate_code FROM orders ORDER BY id DESC LIMIT 3;
 "
 ```
@@ -97,7 +97,7 @@ SELECT id, order_number, status, affiliate_id, affiliate_code FROM orders ORDER 
 ## 9. Cek commission masuk (setelah order "paid")
 
 ```bash
-mysql -h 127.0.0.1 -uroot -padminpwd onetone_store_db -e "
+mysql -h 127.0.0.1 -uroot -p onetone_store_db -e "
 SELECT id, affiliate_id, order_id, amount, status FROM affiliate_commissions;
 "
 ```
