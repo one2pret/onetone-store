@@ -78,7 +78,7 @@ Disable FK checks di MySQL, truncate manual, baru push:
 
 ```sql
 -- Masuk ke MySQL container
-docker exec -it onetone-db mysql -u onetone_user -padminpwd_070585 onetone_db
+docker exec -it onetone-db mysql -u onetone_user -p onetone_db
 
 SET FOREIGN_KEY_CHECKS = 0;
 TRUNCATE TABLE invoices;
@@ -98,7 +98,7 @@ Karena production image tidak punya `node_modules`, cara terbaik: spin up contai
 ### Step 1 — Truncate tabel bermasalah (jika ada data lama)
 
 ```bash
-docker exec -it onetone-db mysql -u onetone_user -padminpwd_070585 onetone_db
+docker exec -it onetone-db mysql -u onetone_user -p onetone_db
 ```
 
 ```sql
@@ -116,7 +116,7 @@ EXIT;
 ```bash
 docker run --rm -it \
   --network onetone-store_onetone-net \
-  -e DATABASE_URL="mysql://onetone_user:adminpwd_070585@onetone-db:3306/onetone_db" \
+  -e DATABASE_URL="mysql://onetone_user:${MYSQL_APP_PASSWORD}@onetone-db:3306/onetone_db" \
   node:20-alpine \
   sh -c "apk add --no-cache git && \
     git clone https://github.com/one2pret/onetone-store.git /app && \
@@ -135,7 +135,7 @@ docker run --rm \
   sh -c "apk add --no-cache git && \
     git clone https://github.com/one2pret/onetone-store.git /app && \
     cd /app && \
-    echo 'DATABASE_URL=mysql://onetone_user:adminpwd_070585@onetone-db:3306/onetone_db' > .env && \
+    echo 'DATABASE_URL=mysql://onetone_user:${MYSQL_APP_PASSWORD}@onetone-db:3306/onetone_db' > .env && \
     npm install -g pnpm && \
     pnpm install && \
     pnpm db:seed"
@@ -176,10 +176,10 @@ Saat ini tidak ada otomasi migration. Setiap schema change perlu dijalankan manu
 docker run --rm ghcr.io/one2pret/onetone-store:latest env | grep NEXT_PUBLIC_
 
 # 2. Cek tabel ada di DB
-docker exec -it onetone-db mysql -u onetone_user -padminpwd_070585 onetone_db -e "SHOW TABLES;"
+docker exec -it onetone-db mysql -u onetone_user -p onetone_db -e "SHOW TABLES;"
 
 # 3. Cek store ada dan aktif
-docker exec -it onetone-db mysql -u onetone_user -padminpwd_070585 onetone_db \
+docker exec -it onetone-db mysql -u onetone_user -p onetone_db \
   -e "SELECT slug, is_active FROM stores;"
 
 # 4. Cek app logs

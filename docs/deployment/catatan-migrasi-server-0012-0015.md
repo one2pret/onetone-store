@@ -1,4 +1,4 @@
-https://onetone.kanuraga.web.id/ ssh ubuntu@43.133.139.76 saya ini menjadi mati This page couldn’t load apa yang harus diperhatikan di perbaiki
+https://onetone.kanuraga.web.id/ ssh ubuntu@<IP_SERVER_STAGING> saya ini menjadi mati This page couldn’t load apa yang harus diperhatikan di perbaiki
 
 Penyebabnya sudah teridentifikasi: bukan DNS, SSL, atau Nginx. Domain dan aplikasi masih hidup, tetapi halaman yang membaca database menghasilkan HTTP 500.
 
@@ -8,7 +8,7 @@ Jangan ulangi drizzle-kit push --force, karena berisiko mengosongkan data penggu
 
 Saya belum bisa masuk langsung karena SSH dari lingkungan saya ditolak (Permission denied). Jalankan pemeriksaan berikut di server:
 
-ssh ubuntu@43.133.139.76
+ssh ubuntu@<IP_SERVER_STAGING>
 cd /opt/onetone-store
 
 docker logs --tail 200 onetone-app 2>&1 | grep -E \
