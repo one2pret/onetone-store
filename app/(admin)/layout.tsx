@@ -20,7 +20,9 @@ export default async function AdminLayout({
   return (
     <NuqsAdapter>
       <SidebarProvider>
-        <div className="min-h-screen bg-background">
+        {/* color-scheme dark: kontrol bawaan browser (ikon kalender, dropdown, scrollbar)
+            ikut gelap, sehingga ikon tanggal di input date/datetime terlihat jelas. */}
+        <div className="min-h-screen bg-background [color-scheme:dark]">
           <AdminSidebar userRole={session.user.role} />
           <div className="lg:pl-[250px]">
             <AdminHeader user={session.user} />
