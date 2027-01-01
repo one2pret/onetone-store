@@ -14,7 +14,7 @@ export function SalesEventForm({ event, used = false, locations }: { event?: Eve
   const router = useRouter();
   const [pending, startTransition] = useTransition();
   const [error, setError] = useState<string | null>(null);
-  const [saved, setSaved] = useState(false);
+  const [saved, setSaved] = useState<SalesEventInput["status"] | null>(null);
   const frozen = used || event?.status === "closed" || event?.status === "cancelled";
   const terminal = event?.status === "closed" || event?.status === "cancelled";
   const prefix = event ? `event-${event.id}` : "new-event";
@@ -34,13 +34,13 @@ export function SalesEventForm({ event, used = false, locations }: { event?: Eve
       status: String(data.get("status")) as SalesEventInput["status"],
     };
     setError(null);
-    setSaved(false);
+    setSaved(null);
     startTransition(async () => {
       try {
         const result = event ? await updateSalesEvent(event.id, values) : await createSalesEvent(values);
         if (!result.success) { setError(result.error); return; }
         if (!event) form.reset();
-        setSaved(true);
+        setSaved(values.status);
         router.refresh();
       } catch {
         setError("Event belum dapat disimpan. Periksa koneksi lalu coba lagi.");
@@ -62,11 +62,11 @@ export function SalesEventForm({ event, used = false, locations }: { event?: Eve
       </select></label>
       <label htmlFor={`${prefix}-notes`} className="text-sm font-medium text-foreground sm:col-span-2">Catatan (opsional)<textarea id={`${prefix}-notes`} name="notes" maxLength={500} rows={2} defaultValue={event?.notes ?? ""} className={`${fieldClass} py-2`} /></label>
     </fieldset>
-    <label htmlFor={`${prefix}-status`} className="block text-sm font-medium text-foreground">Status<select id={`${prefix}-status`} name="status" defaultValue={event?.status ?? "draft"} disabled={terminal || pending} className={fieldClass}>
+    <label htmlFor={`${prefix}-status`} className="block text-sm font-medium text-foreground">Status<select id={`${prefix}-status`} name="status" defaultValue={event?.status ?? "active"} disabled={terminal || pending} className={fieldClass}>
       {SALES_EVENT_STATUSES.filter(status => event ? salesEventCanTransition(event.status, status) : status === "draft" || status === "active").map(status => <option key={status} value={status}>{SALES_EVENT_LABELS[status]}</option>)}
     </select></label>
     {error && <p role="alert" className="text-sm text-foreground">{error}</p>}
-    {saved && <p role="status" className="text-sm text-foreground">{event ? "Event tersimpan." : "Event dibuat. Aktifkan dan pastikan periode berlangsung agar dapat dipilih di POS."}</p>}
+    {saved && <p role="status" className="text-sm text-foreground">{event ? "Event tersimpan." : saved === "active" ? "Event dibuat dan aktif. Kasir dapat memilihnya di POS selama periode berlangsung." : "Event dibuat sebagai Draft. Ubah status ke Aktif agar dapat dipilih di POS."}</p>}
     {!terminal && <button type="submit" disabled={pending} className="min-h-11 rounded-lg bg-primary px-4 text-sm font-semibold text-primary-foreground disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background">{pending ? "Menyimpan..." : event ? "Simpan event" : "Buat event"}</button>}
   </form>;
 }
