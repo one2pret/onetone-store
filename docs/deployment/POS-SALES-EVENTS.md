@@ -11,7 +11,7 @@ Tahap ini belum menyediakan laporan omzet per event, target penjualan, grafik, a
 ## Aturan operasional
 
 - Kode unik, nama, periode wajib. Input dan tampilan waktu event memakai WIB, tersimpan sebagai waktu UTC. Tahun dibatasi 2000–2037 sesuai batas MySQL TIMESTAMP.
-- Event baru berstatus Draft atau Aktif. Draft dapat diaktifkan/dibatalkan; Aktif dapat diselesaikan/dibatalkan. Status terminal tidak dapat dibuka ulang.
+- Event baru berstatus Draft atau Aktif; form admin memilih Aktif secara default supaya event langsung bisa dipilih kasir saat periodenya berjalan (pilih Draft bila event belum siap). Draft dapat diaktifkan/dibatalkan; Aktif dapat diselesaikan/dibatalkan. Status terminal tidak dapat dibuka ulang.
 - Hanya event Aktif dengan `starts_at <= sekarang < ends_at` dapat dipilih. Validasi diulang di server saat membuka sesi, bukan hanya dropdown.
 - Periode membatasi sesi baru, bukan transaksi pada sesi yang sudah dibuka. Kasir tetap harus menutup sesi tersebut.
 - Form Buka Kasir memperbarui daftar event sendiri tanpa memuat ulang halaman: tiap 30 detik selama form terlihat, saat tab atau aplikasi kasir kembali aktif, dan lewat tombol **Perbarui daftar event**. Event yang tidak lagi aktif dilepas dari pilihan. Sesi yang sudah terbuka tetap memakai event awalnya.

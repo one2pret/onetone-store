@@ -61,8 +61,21 @@ describe("sales event interfaces", () => {
     fireEvent.change(screen.getByLabelText("Mulai (WIB)"), { target: { value: "2026-10-12T09:00" } });
     fireEvent.change(screen.getByLabelText("Selesai (WIB)"), { target: { value: "2026-10-12T17:00" } });
     fireEvent.click(screen.getByRole("button", { name: "Buat event" }));
-    await waitFor(() => expect(mocks.create).toHaveBeenCalledWith(expect.objectContaining({ code: "BAZAR", inventoryLocationId: null, status: "draft" })));
-    expect(await screen.findByRole("status")).toHaveTextContent("Event dibuat");
+    await waitFor(() => expect(mocks.create).toHaveBeenCalledWith(expect.objectContaining({ code: "BAZAR", inventoryLocationId: null, status: "active" })));
+    expect(await screen.findByRole("status")).toHaveTextContent("Event dibuat dan aktif");
+  });
+
+  it("still allows saving a new event as Draft on purpose", async () => {
+    render(<SalesEventForm locations={locations} />);
+    expect(screen.getByLabelText("Status")).toHaveValue("active");
+    fireEvent.change(screen.getByLabelText("Kode event"), { target: { value: "BAZAR2" } });
+    fireEvent.change(screen.getByLabelText("Nama event"), { target: { value: "Bazar Draft" } });
+    fireEvent.change(screen.getByLabelText("Mulai (WIB)"), { target: { value: "2026-10-12T09:00" } });
+    fireEvent.change(screen.getByLabelText("Selesai (WIB)"), { target: { value: "2026-10-12T17:00" } });
+    fireEvent.change(screen.getByLabelText("Status"), { target: { value: "draft" } });
+    fireEvent.click(screen.getByRole("button", { name: "Buat event" }));
+    await waitFor(() => expect(mocks.create).toHaveBeenCalledWith(expect.objectContaining({ code: "BAZAR2", status: "draft" })));
+    expect(await screen.findByRole("status")).toHaveTextContent("Event dibuat sebagai Draft");
   });
 
   it("freezes used metadata and preserves seconds when submitting a status change", async () => {
