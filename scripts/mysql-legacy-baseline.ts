@@ -2,16 +2,18 @@ import type { MigrationMeta } from 'drizzle-orm/migrator';
 import type { Connection } from 'mysql2/promise';
 import additions from '../lib/db/mysql-0020-schema-additions.json';
 import { loadMysqlSchemaContract, missingMysqlSchema, readMysqlSchemaInventory } from './mysql-schema-parity';
-import { isStagingDatabaseUrl } from './staging-preflight-target';
+import { isProductionDatabaseUrl, isStagingDatabaseUrl } from './staging-preflight-target';
 
-export type LegacyBaselineTarget = 'staging' | 'clone';
+/** `production-clone` rehearses the production history on a disposable restore. */
+export type LegacyBaselineTarget = 'staging' | 'clone' | 'production' | 'production-clone';
 type JournalRow = { hash: string; created_at: number | string | null };
 
 export function assertLegacyBaselineTarget(url: URL, target: LegacyBaselineTarget) {
   const allowed = target === 'staging' ? isStagingDatabaseUrl(url.href) :
+    target === 'production' ? isProductionDatabaseUrl(url.href) :
     url.protocol === 'mysql:' && url.hostname === '127.0.0.1' && Boolean(url.port) &&
     /^\/onetone_rc_clone_[a-z0-9_]+$/.test(url.pathname) && !url.search && !url.hash;
-  if (!allowed) throw new Error('Legacy migration requires an approved staging target or disposable loopback clone');
+  if (!allowed) throw new Error('Legacy migration requires an approved database target or disposable loopback clone');
 }
 
 const baseline = { hash: 'baseline-manual-through-0015', timestamp: 1790704800000 };
@@ -24,22 +26,53 @@ const reviewedFiles = [
 ];
 export const reviewedLegacyHistory = [baseline, ...reviewedFiles];
 
-export function matchLegacyBaseline(journal: readonly JournalRow[], migrations: readonly MigrationMeta[]) {
-  if (migrations.length !== 21 || !reviewedFiles.every((file, index) =>
-    file.hash === migrations[index + 16].hash && file.timestamp === migrations[index + 16].folderMillis) ||
-    (journal.length !== 5 && journal.length !== 6) ||
-    !journal.every((row, index) => row.hash === reviewedLegacyHistory[index].hash &&
-      Number(row.created_at) === reviewedLegacyHistory[index].timestamp)) {
-    throw new Error('Journal is not the exact reviewed staging legacy baseline');
-  }
-  return journal.length === 6 ? 21 : 20;
+export function hasProductionHistory(target: LegacyBaselineTarget) {
+  return target === 'production' || target === 'production-clone';
 }
 
-export async function assertLegacySchema(connection: Connection, parityApplied: boolean) {
+/**
+ * Number of repository migrations the reviewed journal stands for. Staging was
+ * reviewed with 0016-0019 recorded; production may stop after 0017.
+ */
+export function matchLegacyBaseline(
+  journal: readonly JournalRow[],
+  migrations: readonly MigrationMeta[],
+  target: LegacyBaselineTarget,
+) {
+  const shortest = hasProductionHistory(target) ? 3 : 5;
+  if (migrations.length !== 21 || !reviewedFiles.every((file, index) =>
+    file.hash === migrations[index + 16].hash && file.timestamp === migrations[index + 16].folderMillis) ||
+    journal.length < shortest || journal.length > reviewedLegacyHistory.length ||
+    !journal.every((row, index) => row.hash === reviewedLegacyHistory[index].hash &&
+      Number(row.created_at) === reviewedLegacyHistory[index].timestamp)) {
+    throw new Error('Journal is not the exact reviewed legacy baseline');
+  }
+  return journal.length + 15;
+}
+
+/** Table or `table.column` that an additive migration creates, by migration position. */
+const createdBy: Record<number, readonly string[]> = {
+  18: ['sandbox_bookings', 'sandbox_booking_events', 'order_items.unit_weight_grams'],
+  19: ['checkout_payment_attempts'],
+};
+
+/** `applied` is the number of repository migrations already in the schema. */
+export async function assertLegacySchema(connection: Connection, applied: number) {
   const expected = loadMysqlSchemaContract();
   const actual = await readMysqlSchemaInventory(connection);
-  if (!parityApplied) {
-    const existingNames = new Set(actual.columns.map(signature => JSON.parse(signature)[0]));
+  const existingColumns = actual.columns.map(signature => JSON.parse(signature)[0] as string);
+  const notYetCreated = Object.entries(createdBy)
+    .filter(([position]) => Number(position) >= applied).flatMap(([, names]) => names);
+  const isPending = (name: string) => notYetCreated.some(item => name === item || name.startsWith(item + '.'));
+  // Plain CREATE TABLE / ADD COLUMN would stop halfway on an object that is already there.
+  if (existingColumns.some(isPending)) {
+    throw new Error('Schema already contains objects of a pending migration');
+  }
+  for (const kind of Object.keys(expected) as (keyof typeof expected)[]) {
+    expected[kind] = expected[kind].filter(signature => !isPending(JSON.parse(signature)[0]));
+  }
+  if (applied <= 20) {
+    const existingNames = new Set(existingColumns);
     const actualColumns = new Set(actual.columns);
     // IF NOT EXISTS does not repair a column that exists with the wrong definition.
     if (additions.columns.some(signature =>
@@ -52,6 +85,6 @@ export async function assertLegacySchema(connection: Connection, parityApplied: 
     }
   }
   if (Object.values(missingMysqlSchema(actual, expected)).some(items => items.length)) {
-    throw new Error(parityApplied ? 'Migration 0020 failed schema parity' : 'Legacy schema fails the pre-0020 contract');
+    throw new Error(applied > 20 ? 'Migration 0020 failed schema parity' : 'Legacy schema fails the pre-0020 contract');
   }
 }

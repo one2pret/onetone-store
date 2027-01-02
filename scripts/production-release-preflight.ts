@@ -3,6 +3,7 @@ import { isIP } from 'node:net';
 import { readMigrationFiles } from 'drizzle-orm/migrator';
 import mysql, { type Connection, type RowDataPacket } from 'mysql2/promise';
 import { migrationsFolder, verifiedMigrationPrefix } from './mysql-migrations';
+import { matchLegacyBaseline, reviewedLegacyHistory } from './mysql-legacy-baseline';
 import { missingMysqlSchema, readMysqlSchemaInventory } from './mysql-schema-parity';
 
 export async function verifyProductionReleaseDatabase(connection: Connection) {
@@ -19,10 +20,12 @@ export async function verifyProductionReleaseDatabase(connection: Connection) {
     const [journal] = await connection.query<(RowDataPacket & { hash: string; created_at: string | null })[]>(
       'SELECT hash, created_at FROM __drizzle_migrations ORDER BY created_at, id');
     const expected = readMigrationFiles({ migrationsFolder });
-    if (verifiedMigrationPrefix(journal, expected) !== expected.length) throw new Error('migration_history_incomplete');
+    const legacy = journal[0]?.hash === reviewedLegacyHistory[0].hash;
+    const applied = legacy ? matchLegacyBaseline(journal, expected, 'production') : verifiedMigrationPrefix(journal, expected);
+    if (applied !== expected.length) throw new Error('migration_history_incomplete');
     const missing = missingMysqlSchema(await readMysqlSchemaInventory(connection));
     if (Object.values(missing).some(items => items.length)) throw new Error('schema_parity');
-    return { journalEntries: journal.length };
+    return { journalEntries: journal.length, history: legacy ? 'legacy-baseline' : 'canonical' };
   } finally {
     await connection.rollback();
   }
