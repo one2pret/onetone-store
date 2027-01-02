@@ -42,7 +42,7 @@ describe.skipIf(!url)('versioned MySQL migrations on disposable schemas', () => 
     expect(await applyMysqlMigrations(db.url)).toEqual({ previous: migrations.length, applied: 0 });
     const preflight = await mysql.createConnection(db.url);
     try {
-      expect(await verifyProductionReleaseDatabase(preflight)).toEqual({ journalEntries: 21 });
+      expect(await verifyProductionReleaseDatabase(preflight)).toEqual({ journalEntries: 21, history: 'canonical' });
     } finally {
       await preflight.end();
     }
@@ -209,12 +209,12 @@ describe.skipIf(!url)('versioned MySQL migrations on disposable schemas', () => 
       await expect(applyMysqlMigrations(db.url, migrations, 'clone')).rejects.toThrow('pre-0020 contract');
       await connection.query('ALTER TABLE checkout_payment_attempts RENAME COLUMN fixture_legacy_error TO last_error_code');
       expect((await connection.query(journalSql))[0]).toEqual(history);
-      await expect(verifyProductionReleaseDatabase(connection)).rejects.toThrow('not a verified prefix');
+      await expect(verifyProductionReleaseDatabase(connection)).rejects.toThrow('migration_history_incomplete');
 
       expect(await applyMysqlMigrations(db.url, migrations, 'clone')).toEqual({ previous: 20, applied: 1 });
       expect(await applyMysqlMigrations(db.url, migrations, 'clone')).toEqual({ previous: 21, applied: 0 });
       await expect(applyMysqlMigrations(db.url)).rejects.toThrow('not a verified prefix');
-      await expect(verifyProductionReleaseDatabase(connection)).rejects.toThrow('not a verified prefix');
+      expect(await verifyProductionReleaseDatabase(connection)).toEqual({ journalEntries: 6, history: 'legacy-baseline' });
       const [finished] = await connection.query<RowDataPacket[]>(journalSql);
       expect(finished.slice(0, 5)).toEqual(history);
       expect(finished[5]).toMatchObject({ hash: migrations[20].hash, created_at: migrations[20].folderMillis });
@@ -226,6 +226,116 @@ describe.skipIf(!url)('versioned MySQL migrations on disposable schemas', () => 
       await connection.end();
     }
   }, 30000);
+
+  /** A reviewed production history: marker, 0016 and 0017, without a checkpoint table. */
+  async function productionFixture() {
+    const db = await fixture('onetone_rc_clone_');
+    await applyMysqlMigrations(db.url, migrations.slice(0, 18));
+    const connection = await mysql.createConnection(db.url);
+    await connection.query('DELETE FROM __drizzle_migrations WHERE created_at < 1790704800000');
+    await connection.query("UPDATE __drizzle_migrations SET hash='baseline-manual-through-0015' WHERE created_at=1790704800000");
+    await connection.query('DROP TABLE __onetone_migration_in_progress');
+    await connection.query("INSERT INTO users (id,name,email,password) VALUES (42,'Fixture','fixture@example.test','synthetic')");
+    await connection.query("INSERT INTO products (id,name,slug,price,stock) VALUES (42,'Fixture','fixture',1500,4)");
+    await connection.query("INSERT INTO orders (id,user_id,order_number,subtotal,total) VALUES (42,42,'FIXTURE',1500,1000)");
+    await connection.query("INSERT INTO invoices (id,order_id,xendit_id,amount) VALUES (42,42,'fixture-id',1000)");
+    return { ...db, connection };
+  }
+  const journalRows = 'SELECT id,hash,created_at FROM __drizzle_migrations ORDER BY created_at,id';
+  const checkpointTables = `SELECT COUNT(*) AS count FROM information_schema.TABLES
+    WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '__onetone_migration_in_progress'`;
+
+  it.each([
+    ['without the 0020 objects', false],
+    ['with the 0020 objects already installed', true],
+  ])('applies 0018 to 0020 on the reviewed production history %s and reruns without changes', async (_state, installed) => {
+    const db = await productionFixture();
+    const { connection } = db;
+    try {
+      if (installed) {
+        const batches = await mysql.createConnection({ uri: db.url, multipleStatements: true });
+        try {
+          for (const statement of migrations[20].sql) await batches.query(statement);
+        } finally {
+          await batches.end();
+        }
+      }
+      const snapshot = 'SELECT u.email, o.total, i.amount, p.stock FROM users u JOIN orders o ON o.user_id=u.id JOIN invoices i ON i.order_id=o.id JOIN products p ON p.id=42';
+      const [history] = await connection.query<RowDataPacket[]>(journalRows);
+      const [before] = await connection.query<RowDataPacket[]>(snapshot);
+      expect(history).toHaveLength(3);
+      expect(before).toHaveLength(1);
+
+      expect(await applyMysqlMigrations(db.url, migrations, 'production-clone')).toEqual({ previous: 18, applied: 3 });
+      expect(await applyMysqlMigrations(db.url, migrations, 'production-clone')).toEqual({ previous: 21, applied: 0 });
+      const [finished] = await connection.query<RowDataPacket[]>(journalRows);
+      expect(finished.slice(0, 3)).toEqual(history);
+      expect(finished.slice(3).map(row => row.hash)).toEqual(migrations.slice(18).map(file => file.hash));
+      expect((await connection.query(snapshot))[0]).toEqual(before);
+      expect(await verifyProductionReleaseDatabase(connection)).toEqual({ journalEntries: 6, history: 'legacy-baseline' });
+    } finally {
+      await connection.end();
+    }
+  }, 60000);
+
+  it('rejects any other production history or schema before writing', async () => {
+    const db = await productionFixture();
+    const { connection } = db;
+    const run = () => applyMysqlMigrations(db.url, migrations, 'production-clone');
+    try {
+      const [history] = await connection.query<RowDataPacket[]>(journalRows);
+      // The staging mode keeps its own, longer reviewed history.
+      await expect(applyMysqlMigrations(db.url, migrations, 'clone')).rejects.toThrow('existing journal and checkpoint');
+      await expect(applyMysqlMigrations(db.url, migrations, 'production')).rejects.toThrow('approved database target');
+
+      await connection.query("UPDATE __drizzle_migrations SET hash='wrong' WHERE created_at=?", [migrations[17].folderMillis]);
+      await expect(run()).rejects.toThrow('not the exact reviewed');
+      await connection.query('UPDATE __drizzle_migrations SET hash=? WHERE created_at=?', [migrations[17].hash, migrations[17].folderMillis]);
+      await connection.query("INSERT INTO __drizzle_migrations (hash, created_at) VALUES ('extra', 1)");
+      await expect(run()).rejects.toThrow('not the exact reviewed');
+      await connection.query("DELETE FROM __drizzle_migrations WHERE hash='extra'");
+
+      await connection.query('CREATE TABLE checkout_payment_attempts (id INT PRIMARY KEY)');
+      await expect(run()).rejects.toThrow('objects of a pending migration');
+      await connection.query('DROP TABLE checkout_payment_attempts');
+      await connection.query('ALTER TABLE order_items ADD COLUMN unit_weight_grams INT NULL');
+      await expect(run()).rejects.toThrow('objects of a pending migration');
+      await connection.query('ALTER TABLE order_items DROP COLUMN unit_weight_grams');
+      await connection.query('ALTER TABLE invoices RENAME COLUMN xendit_id TO fixture_xendit_id');
+      await expect(run()).rejects.toThrow('pre-0020 contract');
+      await connection.query('ALTER TABLE invoices RENAME COLUMN fixture_xendit_id TO xendit_id');
+
+      expect((await connection.query(journalRows))[0]).toEqual(history);
+      expect((await connection.query<RowDataPacket[]>(checkpointTables))[0][0].count).toBe(0);
+      await expect(verifyProductionReleaseDatabase(connection)).rejects.toThrow();
+      expect(await run()).toEqual({ previous: 18, applied: 3 });
+    } finally {
+      await connection.end();
+    }
+  }, 60000);
+
+  it('gives up on a busy table without changes, then waits for a short transaction', async () => {
+    const db = await productionFixture();
+    const { connection } = db;
+    try {
+      await connection.beginTransaction();
+      await connection.query('SELECT COUNT(*) FROM order_items');
+      await expect(applyMysqlMigrations(db.url, migrations, 'production-clone', undefined, 1)).rejects.toThrow('safe to retry');
+      const [journal] = await connection.query<RowDataPacket[]>(journalRows);
+      expect(journal).toHaveLength(3);
+      await connection.rollback();
+
+      await connection.beginTransaction();
+      await connection.query('SELECT COUNT(*) FROM order_items');
+      const release = new Promise<void>((resolve, reject) => {
+        setTimeout(() => connection.rollback().then(resolve, reject), 6000);
+      });
+      const [result] = await Promise.all([applyMysqlMigrations(db.url, migrations, 'production-clone'), release]);
+      expect(result).toEqual({ previous: 18, applied: 3 });
+    } finally {
+      await connection.end();
+    }
+  }, 60000);
 
   it('keeps a five-row legacy journal untouched and rehearses a side-by-side data import', async () => {
     const source = await fixture();

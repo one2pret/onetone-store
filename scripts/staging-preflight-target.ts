@@ -12,3 +12,10 @@ export function isStagingDatabaseUrl(value: string | undefined): boolean {
     return false;
   }
 }
+
+/**
+ * Production uses the same Compose service and schema name as staging, so the
+ * URL alone cannot tell them apart. Callers must also require APP_ENV and pin
+ * the address of the verified database container.
+ */
+export const isProductionDatabaseUrl = isStagingDatabaseUrl;
