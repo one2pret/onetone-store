@@ -245,10 +245,21 @@ describe.skipIf(!url)('versioned MySQL migrations on disposable schemas', () => 
   const checkpointTables = `SELECT COUNT(*) AS count FROM information_schema.TABLES
     WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '__onetone_migration_in_progress'`;
 
-  it('applies 0018 to 0020 on the reviewed production history and reruns without changes', async () => {
+  it.each([
+    ['without the 0020 objects', false],
+    ['with the 0020 objects already installed', true],
+  ])('applies 0018 to 0020 on the reviewed production history %s and reruns without changes', async (_state, installed) => {
     const db = await productionFixture();
     const { connection } = db;
     try {
+      if (installed) {
+        const batches = await mysql.createConnection({ uri: db.url, multipleStatements: true });
+        try {
+          for (const statement of migrations[20].sql) await batches.query(statement);
+        } finally {
+          await batches.end();
+        }
+      }
       const snapshot = 'SELECT u.email, o.total, i.amount, p.stock FROM users u JOIN orders o ON o.user_id=u.id JOIN invoices i ON i.order_id=o.id JOIN products p ON p.id=42';
       const [history] = await connection.query<RowDataPacket[]>(journalRows);
       const [before] = await connection.query<RowDataPacket[]>(snapshot);
